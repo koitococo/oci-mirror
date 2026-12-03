@@ -173,6 +173,8 @@ kill -0 "$mirror_pid"
 
 规范化只用于确定回源位置：`alpine`、`library/alpine` 自动回退到 Docker Hub，API 是 `registry-1.docker.io`，官方镜像补 `library/`。后端路径、鉴权 scope 和覆盖 Tag 保持客户端原仓库名，缓存同时按原仓库名和规范化来源隔离。短名的回源映射不授予后端读取权限。上游须使用 HTTPS/443，不能用路径指定端口、IP 或上游凭据。
 
+短名（如 `run-npu/ssh-helper`）隐式回源 Docker Hub 时，如果 Hub 最终返回非 `200` 的 HTTP 状态，且 Mirror 尚未向客户端开始发送响应，则重新查询本地后端并返回它的结果（包括 `404`）。本地原有命中、认证或后端错误不会触发回源；显式指定 `docker.io/…` 的请求仍按通常的回源错误语义处理。DNS、连接、缓存或内容校验错误不属于此规则。
+
 上游连接池和同仓库 pull token 可复用；速率与鉴权上下文数有界，见[出站参数](docs/poc.md#上游认证与出站策略)。
 
 ### 可选上游认证

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -103,5 +106,123 @@ func TestLocalOnlyRepositoryPrefix(t *testing.T) {
 		if got != want {
 			t.Errorf("%s: fallback rejection %q, want %q", tc.repo, got, want)
 		}
+	}
+}
+
+func TestImplicitDockerHubReadPreservesZotMiss(t *testing.T) {
+	const (
+		repo     = "run-npu/ssh-helper"
+		media    = "application/vnd.oci.image.manifest.v1+json"
+		manifest = `{"schemaVersion":2,"mediaType":"` + media + `","layers":[]}`
+	)
+	for _, tc := range []struct {
+		name, method, repository, resource string
+		zot, hub, want, zotCalls           int
+	}{
+		{"implicit Hub 404", http.MethodGet, repo, "manifests/missing", 404, 404, 404, 3},
+		{"implicit Hub 500", http.MethodGet, repo, "manifests/missing", 404, 500, 404, 3},
+		{"implicit HEAD miss", http.MethodHead, repo, "manifests/missing", 404, 404, 404, 3},
+		{"implicit public manifest", http.MethodGet, repo, "manifests/public", 404, 200, 200, 2},
+		{"implicit missing blob", http.MethodGet, repo, "blobs/sha256:" + strings.Repeat("a", 64), 404, 404, 404, 2},
+		{"explicit Hub 500", http.MethodGet, "docker.io/" + repo, "manifests/missing", 404, 500, 502, 2},
+		{"explicit Hub endpoint 404", http.MethodGet, "registry-1.docker.io/" + repo, "manifests/missing", 404, 404, 404, 2},
+		{"Zot hit", http.MethodGet, repo, "manifests/local", 200, 0, 200, 1},
+		{"Zot unauthorized", http.MethodGet, repo, "manifests/private", 401, 0, 401, 1},
+		{"Zot forbidden", http.MethodGet, repo, "manifests/private", 403, 0, 403, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			miss := fmt.Sprintf("{\"errors\":[{\"code\":\"NAME_UNKNOWN\",\"message\":\"repository name not known to registry\",\"detail\":{\"name\":%q}}]}\n", tc.repository)
+			path := "/v2/" + tc.repository + "/" + tc.resource
+			var zotCalls, hubCalls atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				zotCalls.Add(1)
+				if r.URL.Path != path {
+					t.Errorf("Zot path = %q, want %q", r.URL.Path, path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Zot-Test", "original")
+				if tc.zot == http.StatusUnauthorized {
+					w.Header().Set("WWW-Authenticate", `Basic realm="Zot"`)
+				}
+				w.WriteHeader(tc.zot)
+				if r.Method == http.MethodGet {
+					body := "Zot response"
+					if tc.zot == http.StatusNotFound {
+						body = miss
+					}
+					_, _ = io.WriteString(w, body)
+				}
+			}))
+			defer backend.Close()
+			backendURL, err := url.Parse(backend.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hubPath := "/v2/" + repo + "/" + tc.resource
+			hub := upstreamAuthRoundTripper(func(r *http.Request) (*http.Response, error) {
+				hubCalls.Add(1)
+				if r.URL.Scheme != "https" || r.URL.Host != "registry-1.docker.io" || tc.hub == 0 {
+					t.Errorf("unexpected upstream request %s %s", r.Method, r.URL)
+					return nil, errors.New("unexpected upstream request")
+				}
+				status, body := http.StatusOK, ""
+				switch r.URL.Path {
+				case "/v2/":
+				case hubPath:
+					status, body = tc.hub, manifest
+				default:
+					t.Errorf("unexpected Hub path %q", r.URL.Path)
+					return nil, errors.New("unexpected Hub path")
+				}
+				return &http.Response{
+					StatusCode: status, Header: http.Header{"Content-Type": {media}},
+					Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: r,
+				}, nil
+			})
+			limits := cacheLimits{
+				manifestBytes: 4096, manifestEntries: 16, blobBytes: 4096, blobEntries: 16,
+				stagingBytes: 4096, upstreamStagingBytes: 4096, fetches: 2, upstreamFetches: 2,
+			}
+			cache, err := newMirrorCache(t.Context(), t.TempDir(), hub, limits,
+				upstreamLimits{registries: 1, scopes: 1, burst: 16, requestsPerSecond: 100}, upstreamAuth{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cache.close()
+			res := httptest.NewRecorder()
+			overlay(backendURL, fallbackPolicy{}, cache, backend.Client().Transport).
+				ServeHTTP(res, httptest.NewRequest(tc.method, path, nil))
+			if res.Code != tc.want {
+				t.Errorf("status = %d, want %d; body = %q", res.Code, tc.want, res.Body)
+			}
+			body, zotHeader := res.Body.String(), res.Header().Get("X-Zot-Test")
+			if tc.method == http.MethodHead && body != "" {
+				t.Errorf("HEAD response unexpectedly sent a body: %q", body)
+			}
+			if tc.zot == http.StatusUnauthorized && res.Header().Get("WWW-Authenticate") != `Basic realm="Zot"` {
+				t.Errorf("Zot authentication challenge not preserved: %v", res.Header())
+			}
+			switch {
+			case tc.hub == 0:
+				if body != "Zot response" || zotHeader != "original" || hubCalls.Load() != 0 {
+					t.Errorf("expected Zot response with no upstream calls, got %q, Zot header %q, %d upstream calls", body, zotHeader, hubCalls.Load())
+				}
+			case tc.hub == http.StatusOK:
+				if body != manifest || zotHeader != "" {
+					t.Errorf("expected public manifest, got %q, Zot header %q", body, zotHeader)
+				}
+			case tc.repository == repo:
+				if zotHeader != "original" || tc.method == http.MethodGet && body != miss {
+					t.Errorf("expected original Zot miss %q, got %q, Zot header %q", miss, body, zotHeader)
+				}
+			default:
+				if zotHeader != "" || body == miss {
+					t.Errorf("expected explicit Hub error, got %q, Zot header %q", body, zotHeader)
+				}
+			}
+			if got := int(zotCalls.Load()); got != tc.zotCalls {
+				t.Errorf("Zot calls = %d, want %d", got, tc.zotCalls)
+			}
+		})
 	}
 }

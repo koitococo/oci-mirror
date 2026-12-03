@@ -90,22 +90,34 @@ func (c *mirrorCache) close() error {
 	return c.cacheStorage.close()
 }
 
-func (c *mirrorCache) serve(w http.ResponseWriter, r *http.Request, read readRequest) {
+// backendRetry rechecks the backend without upstream fallback, before any
+// bytes have been committed to the client.
+type backendRetry func()
+
+func (retry backendRetry) applies(err error) bool {
+	if retry == nil {
+		return false
+	}
+	status := fetchUpstreamStatus(err)
+	return status != 0 && status != http.StatusOK
+}
+
+func (c *mirrorCache) serve(w http.ResponseWriter, r *http.Request, read readRequest, retry backendRetry) {
 	w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
 	if read.kind == "manifests" {
-		c.serveManifest(w, r, read.repository, read.reference)
+		c.serveManifest(w, r, read.repository, read.reference, retry)
 	} else {
-		c.serveBlob(w, r, read.repository, read.reference)
+		c.serveBlob(w, r, read.repository, read.reference, retry)
 	}
 }
 
-func (c *mirrorCache) serveManifest(w http.ResponseWriter, r *http.Request, repo resolvedRepository, ref string) {
+func (c *mirrorCache) serveManifest(w http.ResponseWriter, r *http.Request, repo resolvedRepository, ref string, retry backendRetry) {
 	key := cacheKey{repositoryScope(repo), ref}
 	accept := r.Header.Values("Accept")
 	m, err := c.manifests.get(r.Context(), key)
 	if err != nil {
 		setRequestCache(r.Context(), "error")
-		manifestRequestFailed(w, r, repo, ref, diagnoseAt("manifest_lookup", cacheStorageError(err)))
+		manifestRequestFailed(w, r, repo, ref, diagnoseAt("manifest_lookup", cacheStorageError(err)), nil)
 		return
 	}
 	if m == nil {
@@ -124,7 +136,7 @@ func (c *mirrorCache) serveManifest(w http.ResponseWriter, r *http.Request, repo
 		defer cancel()
 		m, err = c.fetchManifest(ctx, repo, key, allowed)
 		if err != nil {
-			manifestRequestFailed(w, r, repo, ref, err)
+			manifestRequestFailed(w, r, repo, ref, err, retry)
 			return
 		}
 	} else {
@@ -272,7 +284,7 @@ func accepts(values []string, mediaType string) bool {
 	return quality > 0
 }
 
-func (c *mirrorCache) serveBlob(w http.ResponseWriter, r *http.Request, repo resolvedRepository, digest string) {
+func (c *mirrorCache) serveBlob(w http.ResponseWriter, r *http.Request, repo resolvedRepository, digest string, retry backendRetry) {
 	key := cacheKey{repositoryScope(repo), digest}
 	defer c.blobs.pin(key)()
 	f, err := c.blobs.open(r.Context(), key)
@@ -290,13 +302,12 @@ func (c *mirrorCache) serveBlob(w http.ResponseWriter, r *http.Request, repo res
 	setRequestCache(r.Context(), "miss")
 	flight := c.joinBlobFlight(repo, key)
 	if earlyBlobGET(r) {
-		c.serveColdBlob(w, r, key, flight)
+		c.serveColdBlob(w, r, key, flight, retry)
 		return
 	}
 	if err := flight.wait(r.Context()); err != nil {
 		if r.Context().Err() == nil {
-			blobRequestFailed(r.Context(), key, flight, "", err)
-			writeFetchError(w, "blobs", err)
+			blobFetchFailed(w, r.Context(), key, flight, err, retry)
 		}
 		return
 	}
@@ -555,14 +566,20 @@ func manifestValidationFailure(resp *http.Response, reason string, err error, fi
 	return &diagnosticError{stage: "manifest_validate", reason: reason, upstreamStatus: resp.StatusCode, err: err, fields: appendUpstreamHost(fields, resp.Request)}
 }
 
-func manifestRequestFailed(w http.ResponseWriter, r *http.Request, repo resolvedRepository, ref string, err error) {
+func manifestRequestFailed(w http.ResponseWriter, r *http.Request, repo resolvedRepository, ref string, err error, retry backendRetry) {
 	status, code, message := fetchFailureResponse("manifests", err)
 	stage, reason := diagnosticDetails(err, "manifest_fetch")
 	ctx := r.Context()
 	attrs := []any{
 		"request_id", requestID(ctx), "repository", repo.downstream, "reference", ref,
 		"logical_registry", repo.logicalRegistry, "upstream_registry", repo.source.RegistryStr(),
-		"stage", stage, "reason", reason, "response_status", status,
+		"stage", stage, "reason", reason,
+	}
+	useBackend := retry.applies(err)
+	if useBackend {
+		attrs = append(attrs, "fallback", "backend")
+	} else {
+		attrs = append(attrs, "response_status", status)
 	}
 	attrs = appendDiagnosticFields(attrs, err)
 	if upstreamStatus := diagnosticUpstreamStatus(err); upstreamStatus != 0 {
@@ -579,6 +596,10 @@ func manifestRequestFailed(w http.ResponseWriter, r *http.Request, repo resolved
 		level = slog.LevelInfo
 	}
 	slog.Log(ctx, level, "manifest_request_failed", attrs...)
+	if useBackend {
+		retry()
+		return
+	}
 	registryError(w, status, code, message)
 }
 

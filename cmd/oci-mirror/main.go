@@ -90,34 +90,51 @@ func overlay(backend *url.URL, policy fallbackPolicy, cache *mirrorCache, transp
 			// Keep the gateway's response ID, not any value returned by the backend.
 			resp.Header.Del(requestIDHeader)
 			resp.Trailer.Del(requestIDHeader)
-			if resp.StatusCode != http.StatusNotFound || resp.Request == nil {
-				return nil
-			}
-			read, reason := policy.classify(resp.Request)
-			if read.kind == "" {
-				return nil
-			}
-			decision := backendMissDecision{reason: reason}
-			if reason == "" {
-				decision = checkBackendMiss(resp, read, observed)
-			}
-			if decision.reason != "" {
-				decision.logSkipped(resp, read)
-				return nil
-			}
-			slog.DebugContext(resp.Request.Context(), "backend_fallback",
-				"request_id", requestID(resp.Request.Context()), "method", resp.Request.Method,
-				"kind", read.kind, "backend_status", resp.StatusCode)
-			return &backendMiss{read}
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			var miss *backendMiss
-			if errors.As(err, &miss) {
-				cache.serve(w, r, miss.read)
-				return
-			}
 			registryError(w, http.StatusBadGateway, "UNAVAILABLE", "registry backend transport failed")
 		},
+	}
+	localProxy := *proxy
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		_ = localProxy.ModifyResponse(resp)
+		if resp.StatusCode != http.StatusNotFound || resp.Request == nil {
+			return nil
+		}
+		read, reason := policy.classify(resp.Request)
+		if read.kind == "" {
+			return nil
+		}
+		decision := backendMissDecision{reason: reason}
+		if reason == "" {
+			decision = checkBackendMiss(resp, read, observed)
+		}
+		if decision.reason != "" {
+			decision.logSkipped(resp, read)
+			return nil
+		}
+		slog.DebugContext(resp.Request.Context(), "backend_fallback",
+			"request_id", requestID(resp.Request.Context()), "method", resp.Request.Method,
+			"kind", read.kind, "backend_status", resp.StatusCode)
+		return &backendMiss{read}
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		var miss *backendMiss
+		if !errors.As(err, &miss) {
+			localProxy.ErrorHandler(w, r, err)
+			return
+		}
+		var retry backendRetry
+		if miss.read.repository.implicitDockerHub {
+			retry = func() {
+				w.Header().Del("Docker-Distribution-API-Version")
+				// Use the original request and authorization; do not fall back
+				// again if the backend still has no copy.
+				localProxy.ServeHTTP(w, r)
+			}
+		}
+		cache.serve(w, r, miss.read, retry)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		entry := requestLog{id: newLogID(), cache: "bypass"}

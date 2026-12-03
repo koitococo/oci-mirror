@@ -122,6 +122,17 @@ func blobRequestFailed(ctx context.Context, key cacheKey, f *blobFlight, stage s
 	slog.Log(ctx, level, "blob_request_failed", attrs...)
 }
 
+func blobFetchFailed(w http.ResponseWriter, ctx context.Context, key cacheKey, f *blobFlight, err error, retry backendRetry) {
+	if retry.applies(err) {
+		slog.DebugContext(ctx, "blob_backend_retry", "request_id", requestID(ctx), "flight_id", f.id,
+			"repository", key.downstream, "digest", key.reference, "upstream_status", fetchUpstreamStatus(err))
+		retry()
+		return
+	}
+	blobRequestFailed(ctx, key, f, "", err)
+	writeFetchError(w, "blobs", err)
+}
+
 func abortBlobResponse(ctx context.Context, key cacheKey, f *blobFlight, stage, reason string, sent, expected int64) {
 	level := slog.LevelWarn
 	if ctx.Err() != nil {
@@ -132,7 +143,7 @@ func abortBlobResponse(ctx context.Context, key cacheKey, f *blobFlight, stage, 
 	panic(http.ErrAbortHandler)
 }
 
-func (c *mirrorCache) serveColdBlob(w http.ResponseWriter, r *http.Request, key cacheKey, f *blobFlight) {
+func (c *mirrorCache) serveColdBlob(w http.ResponseWriter, r *http.Request, key cacheKey, f *blobFlight, retry backendRetry) {
 	ctx := r.Context()
 	var offset int64
 	var buf []byte
@@ -164,8 +175,7 @@ func (c *mirrorCache) serveColdBlob(w http.ResponseWriter, r *http.Request, key 
 					abortBlobResponse(ctx, key, f, failure.stage, "producer_failed", offset, length)
 					return
 				}
-				blobRequestFailed(ctx, key, f, "", err)
-				writeFetchError(w, "blobs", err)
+				blobFetchFailed(w, ctx, key, f, err, retry)
 				return
 			}
 			if offset == 0 {

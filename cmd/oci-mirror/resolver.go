@@ -17,9 +17,10 @@ const (
 )
 
 type resolvedRepository struct {
-	downstream      string // Zot and its authorization always see precisely this name.
-	logicalRegistry string
-	source          name.Repository
+	downstream        string // Zot and its authorization always see precisely this name.
+	logicalRegistry   string
+	source            name.Repository
+	implicitDockerHub bool
 }
 
 func registryDNS(host string) bool {
@@ -88,7 +89,11 @@ func resolveRepository(raw string) (resolvedRepository, error) {
 	if err != nil {
 		return resolvedRepository{}, err
 	}
-	return resolvedRepository{downstream: raw, logicalRegistry: logical, source: upstream}, nil
+	first, _, hasNamespace := strings.Cut(raw, "/")
+	implicit := logical == dockerHub && (!hasNamespace || logicalRegistry(first) != dockerHub)
+	return resolvedRepository{
+		downstream: raw, logicalRegistry: logical, source: upstream, implicitDockerHub: implicit,
+	}, nil
 }
 
 type fallbackPolicy struct {
