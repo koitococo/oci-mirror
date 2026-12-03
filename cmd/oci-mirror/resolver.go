@@ -47,6 +47,20 @@ func registryFlag(set map[string]struct{}) func(string) error {
 	}
 }
 
+func repositoryPrefixFlag(set map[string]struct{}) func(string) error {
+	return func(pattern string) error {
+		prefix, ok := strings.CutSuffix(pattern, "/*")
+		if !ok {
+			return errors.New("expected a repository prefix ending in /*, e.g. private/*")
+		}
+		if _, err := resolveRepository(prefix); err != nil {
+			return err
+		}
+		set[prefix] = struct{}{}
+		return nil
+	}
+}
+
 func resolveRepository(raw string) (resolvedRepository, error) {
 	if raw != strings.ToLower(raw) || strings.ContainsAny(raw, ":@") {
 		return resolvedRepository{}, errors.New("expected a lowercase OCI repository without port, tag or digest")
@@ -78,10 +92,23 @@ func resolveRepository(raw string) (resolvedRepository, error) {
 }
 
 type fallbackPolicy struct {
-	allowed, denied map[string]struct{}
+	allowed, denied, localOnlyPrefixes map[string]struct{}
 }
 
 func (p fallbackPolicy) rejection(repo resolvedRepository) string {
+	if len(p.localOnlyPrefixes) != 0 {
+		// Look up only complete namespace components of the original name.
+		for parent := repo.downstream; ; {
+			slash := strings.LastIndexByte(parent, '/')
+			if slash < 0 {
+				break
+			}
+			parent = parent[:slash]
+			if _, local := p.localOnlyPrefixes[parent]; local {
+				return "repository_local_only"
+			}
+		}
+	}
 	if _, denied := p.denied[repo.logicalRegistry]; denied {
 		return "registry_denied"
 	}

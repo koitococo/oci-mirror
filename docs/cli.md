@@ -20,6 +20,7 @@
 | --- | --- | --- |
 | `-allow-registry` | 不设置 | 只允许列出的上游 Registry 主机名回退。可以重复传；不传表示不启用白名单。 |
 | `-deny-registry` | 不设置 | 禁止列出的上游 Registry 主机名回退。可以重复传，且优先于允许名单；常用于禁止 Mirror 回到自己的入口域名。 |
+| `-local-only-repository` | 不设置 | 可重复。格式为 `'private/*'` 或 `'team/images/*'`（在 shell 中加引号）。匹配原始下游仓库路径中该命名空间的所有下级仓库，包括多级路径；不匹配命名空间本身或相似前缀。匹配仓库的 Manifest 和 Blob 读取只使用后端，不查 Mirror 缓存或回源；不改变认证和写入权限。 |
 | `-private-dns-host` | 不设置 | 只给指定的上游 DNS 主机名开例外，允许它解析到 RFC 1918 私网 IPv4 或 IPv6 ULA。可重复传；不接受 IP 字面量，也不是关闭出站地址检查。普通公网回源不用配置。 |
 | `-upstream-authfile` | 不设置（匿名回源） | 指向带内嵌凭据的 Docker/Skopeo `auth.json`。不自动读取默认登录文件，也不调用 credential helper。更新文件后可发送 `SIGHUP` 重载。 |
 | `-upstream-authfile-watch` | `false` | Linux 上可选：通过 inotify 监听凭据文件变更，自动重载。需同时配置 `-upstream-authfile`；容器内只读挂载文件的父目录，更新时原子替换文件，不要替换父目录。 |

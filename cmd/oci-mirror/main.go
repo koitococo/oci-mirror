@@ -153,11 +153,13 @@ func run() error {
 		return nil
 	})
 	policy := fallbackPolicy{
-		allowed: make(map[string]struct{}),
-		denied:  make(map[string]struct{}),
+		allowed:           make(map[string]struct{}),
+		denied:            make(map[string]struct{}),
+		localOnlyPrefixes: make(map[string]struct{}),
 	}
 	flag.Func("allow-registry", "allow fallback for this logical registry hostname (repeatable; empty allows all non-denied registries)", registryFlag(policy.allowed))
 	flag.Func("deny-registry", "deny fallback for this logical registry hostname (repeatable; takes precedence)", registryFlag(policy.denied))
+	flag.Func("local-only-repository", "disable fallback for a downstream repository prefix, e.g. private/* (repeatable)", repositoryPrefixFlag(policy.localOnlyPrefixes))
 	privateDNSHosts := make(map[string]struct{})
 	flag.Func("private-dns-host", "exact upstream DNS hostname allowed to resolve to RFC 1918 or IPv6 ULA addresses (repeatable)", func(host string) error {
 		if _, err := netip.ParseAddr(host); err == nil {

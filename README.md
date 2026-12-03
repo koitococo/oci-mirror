@@ -167,7 +167,9 @@ kill -0 "$mirror_pid"
 
 ## 动态上游
 
-具体资源得到可信本地缺失后，回退始终启用。`-allow-registry`、`-deny-registry` 都可重复，按规范化后的逻辑 Registry 匹配：deny 优先；allow 为空时不额外限制 Registry（包括 Docker Hub），非空时只允许列出的 Registry。上游连接仍必须通过出站策略。
+具体资源得到可信本地缺失后，只有策略允许才回退。仅用于私有存储和推送的命名空间可设置 `-local-only-repository='private/*'`（可重复，按客户端原始仓库路径的前缀匹配，不含入口域名）。这会匹配 `private/app` 和 `private/team/app`，但不匹配 `private` 或 `private-other/app`。匹配仓库的读取和上传都只走后端；推送前的 Manifest HEAD 缺失检查直接返回后端 `404`，不会访问 Mirror 缓存或尝试回源。同名公网覆盖仓库不要纳入这些前缀。
+
+`-allow-registry`、`-deny-registry` 都可重复，按规范化后的逻辑 Registry 匹配：deny 优先；allow 为空时不额外限制 Registry（包括 Docker Hub），非空时只允许列出的 Registry。上游连接仍必须通过出站策略。
 
 规范化只用于确定回源位置：`alpine`、`library/alpine` 自动回退到 Docker Hub，API 是 `registry-1.docker.io`，官方镜像补 `library/`。后端路径、鉴权 scope 和覆盖 Tag 保持客户端原仓库名，缓存同时按原仓库名和规范化来源隔离。短名的回源映射不授予后端读取权限。上游须使用 HTTPS/443，不能用路径指定端口、IP 或上游凭据。
 
