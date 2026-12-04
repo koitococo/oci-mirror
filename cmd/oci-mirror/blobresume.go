@@ -26,7 +26,7 @@ func newBlobTransferFailure(stage, reason string, offset int64, status int, err 
 	return &blobTransferFailure{stage: stage, reason: reason, offset: offset, upstreamStatus: status, err: err}
 }
 
-func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client, digest string, limit int64, exact bool, progress io.Writer) (int64, error) {
+func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client, digest string, limit int64, exact, quotaBound bool, progress io.Writer) (int64, error) {
 	body := initial.Body
 	defer func() {
 		_ = body.Close()
@@ -101,7 +101,7 @@ func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client
 			if err != nil {
 				return 0, newBlobTransferFailure(stageName, "upstream_read_failed", n, status, err)
 			}
-			if !exact && limit < maxBlobBytes {
+			if !exact && quotaBound {
 				return 0, newBlobTransferFailure(stageName, "upstream_blob_excess", n, status, errCacheFull)
 			}
 			return 0, newBlobTransferFailure(stageName, "upstream_blob_excess", n, status,

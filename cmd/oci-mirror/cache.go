@@ -21,10 +21,7 @@ import (
 	registry "github.com/google/go-containerregistry/pkg/v1/remote/transport"
 )
 
-const (
-	maxManifestBytes = 4 << 20
-	maxBlobBytes     = 2 << 30
-)
+const maxManifestBytes = 4 << 20
 
 var manifestTypes = []string{
 	"application/vnd.oci.image.index.v1+json",
@@ -464,7 +461,7 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 	if !known && resp.ContentLength >= 0 {
 		expected, known = resp.ContentLength, true
 	}
-	if known && expected > maxBlobBytes {
+	if maxBytes := c.quota.limits.maxBlobBytes; known && maxBytes > 0 && expected > maxBytes {
 		reason = "blob_too_large"
 		return expected, errors.New("upstream blob length above single-blob limit")
 	}
@@ -504,7 +501,7 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 	initial := resp
 	resp = nil // The transfer owns the initial body, including on a resume.
 	stage = "transfer"
-	n, err := copyVerifiedBlob(file, initial, client, key.reference, limit, known, progress)
+	n, err := copyVerifiedBlob(file, initial, client, key.reference, limit, known, limitDimension != blobMaxBytesFlag, progress)
 	offset = n
 	if err != nil {
 		_ = file.Close()
@@ -532,7 +529,7 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 }
 
 func blobDownloadLimit(l cacheLimits) (int64, string) {
-	limit, dimension := int64(maxBlobBytes), "max_blob_bytes"
+	limit, dimension := l.maxBlobBytes, blobMaxBytesFlag
 	for _, candidate := range [...]struct {
 		bytes int64
 		name  string
@@ -541,7 +538,7 @@ func blobDownloadLimit(l cacheLimits) (int64, string) {
 		{l.stagingBytes, "cache-staging-bytes"},
 		{l.upstreamStagingBytes, "cache-upstream-staging-bytes"},
 	} {
-		if candidate.bytes < limit {
+		if limit == 0 || candidate.bytes < limit {
 			limit, dimension = candidate.bytes, candidate.name
 		}
 	}

@@ -24,8 +24,11 @@ func quotaLimit(err error, dimension string) error {
 	return &quotaLimitError{dimension: dimension, err: err}
 }
 
+const blobMaxBytesFlag = "cache-blob-max-bytes"
+
 type cacheLimits struct {
 	manifestBytes, blobBytes           int64
+	maxBlobBytes                       int64
 	manifestEntries, blobEntries       int
 	blobSoftBytes                      int64
 	blobSoftEntries                    int
@@ -40,6 +43,7 @@ func cacheLimitFlags() *cacheLimits {
 	flag.IntVar(&l.manifestEntries, "cache-manifest-entries", 10000, "total Manifest digest records and Tag bindings")
 	flag.DurationVar(&l.manifestTTL, "cache-manifest-ttl", 0, "maximum Manifest freshness before fetching upstream again (0 disables expiration)")
 	flag.Int64Var(&l.blobBytes, "cache-blob-bytes", 16<<30, "hard limit on published Blob payload bytes")
+	flag.Int64Var(&l.maxBlobBytes, blobMaxBytesFlag, 0, "maximum bytes per upstream Blob download (0 disables the per-Blob limit)")
 	flag.IntVar(&l.blobEntries, "cache-blob-entries", 10000, "hard limit on published Blob records")
 	flag.Int64Var(&l.blobSoftBytes, "cache-blob-soft-bytes", 0, "Blob byte eviction target (0 uses the hard limit)")
 	flag.IntVar(&l.blobSoftEntries, "cache-blob-soft-entries", 0, "Blob record eviction target (0 uses the hard limit)")
@@ -55,6 +59,9 @@ func (l cacheLimits) validate() error {
 	if l.manifestBytes <= 0 || l.blobBytes <= 0 || l.manifestEntries <= 0 || l.blobEntries <= 0 ||
 		l.stagingBytes <= 0 || l.upstreamStagingBytes <= 0 || l.fetches <= 0 || l.upstreamFetches <= 0 {
 		return errors.New("cache quota limits must be positive")
+	}
+	if l.maxBlobBytes < 0 {
+		return errors.New(blobMaxBytesFlag + " must not be negative")
 	}
 	if l.manifestTTL < 0 {
 		return errors.New("cache-manifest-ttl must not be negative")

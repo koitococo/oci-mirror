@@ -42,7 +42,7 @@ Zot 的 HTTP Basic 可由 `http.auth.htpasswd.path` 与可选的 `http.accessCon
 | 0001 §2.1、§4：Manifest | 按请求独立获取原始 Manifest，不拉取 config、层或 Index 的子 Manifest。支持 OCI Image Manifest / Image Index 与 Docker schema 2 Manifest / Manifest List。Tag 和 digest 绑定持久化；默认关闭 TTL，已缓存的 Tag 不随公网更新而刷新。 |
 | 0002 §5、0001 §2.2：Blob | 一次冷读只下载目标 digest，并发读者共用同一个生产者。可信长度的完整冷 GET 可以读取正在写入的暂存前缀；末尾至少一字节在验证和发布后发送。冷 Range 等整块校验发布后才从正式缓存返回 `206` 或 `416`。 |
 
-冷获取和过期刷新的 Manifest 上限均为 4 MiB、30 秒，Blob 上限为 2 GiB、10 分钟。缓存了 Manifest 不等于所有依赖都已离线可读。
+冷获取和过期刷新的 Manifest 限于 4 MiB、30 秒。Blob 回源限时 10 分钟，默认没有独立的单 Blob 字节上限，但仍受以下缓存和暂存配额约束。缓存了 Manifest 不等于所有依赖都已离线可读。
 
 规范化不改变后端仓库、鉴权 scope 或覆盖 Tag。缓存同时按下游原仓库名和规范化上游来源隔离；`alpine`、`library/alpine`、`docker.io/library/alpine` 即使同指一个上游，也各自持有缓存。Tag 省略时由 OCI 客户端请求 `latest`；协议层仍要求有效 Tag 或 SHA-256 digest。
 
@@ -54,7 +54,7 @@ Zot 的 HTTP Basic 可由 `http.auth.htpasswd.path` 与可选的 `http.accessCon
 
 重启恢复 Manifest 绑定、可用的新鲜度标记与已发布的 Blob，清理中断的暂存文件及孤立 Blob 文件（不受 Blob TTL 约束），并按下文的软水位尽力回收 Blob，不修剪 Manifest 记录。已初始化的缓存丢失目录数据库时启动失败，不会静默创建新库。旧布局在 `mirror-v1/` 旁的缓存文件不会被读取、迁移或删除。
 
-字节参数传十进制整数。TTL 和 Blob 软水位接受 `0`，其余配额参数须为正数。
+字节参数传十进制整数。TTL、Blob 软水位和单 Blob 大小上限接受 `0`，其余配额参数须为正数。
 
 | 参数 | 默认 | 计量对象 |
 | --- | ---: | --- |
@@ -66,6 +66,7 @@ Zot 的 HTTP Basic 可由 `http.auth.htpasswd.path` 与可选的 `http.accessCon
 | `-cache-blob-soft-bytes` | `0` | Blob 载荷字节回收目标；`0` 等于对应硬限额 |
 | `-cache-blob-soft-entries` | `0` | Blob 记录数回收目标；`0` 等于对应硬限额 |
 | `-cache-blob-ttl` | `0` | Blob 发布后的防淘汰期（Go duration，如 `30m`）；`0` 不保护，负值报错 |
+| `-cache-blob-max-bytes` | `0` | 单个回源 Blob 的字节上限；`0` 不设独立上限 |
 | `-cache-staging-bytes` | 8 GiB | 全局 Blob 暂存预留 |
 | `-cache-upstream-staging-bytes` | 4 GiB | 每个逻辑 Registry 的 Blob 暂存预留 |
 | `-cache-fetches` | 4 | 全局并行回源请求（含 Manifest 刷新） |
