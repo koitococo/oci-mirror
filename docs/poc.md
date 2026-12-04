@@ -451,6 +451,10 @@ printf '公网/回退根 digest: %s\n旧子清单 digest: %s\nZot 覆盖 digest:
 
 ### 复用留存的 JWT fixture
 
+**不要在现有 Docker daemon 的网络命名空间内启动第二个 rootful `dockerd`。** `--bridge none` 启动时会删除同一网络命名空间里已有的 `docker0`；只用 `unshare --mount`，或分开 socket、data-root、exec-root 并禁用 iptables，都不能保护现有网桥。
+
+验收优先复用现有 daemon。必须启动独立 daemon 时，使用一次性 VM，或在 `unshare --mount --net --propagation private` 启动的独立网络命名空间中运行：先确认 `/proc/self/ns/net` 的标识不同于外层，再启动 daemon，并在同一隔离环境部署测试 fixture。独立网络命名空间不能直接复用下文留存 fixture 的私有 Docker 网络；不要为了连通性去掉 `--net`。
+
 若本机已建好留存 fixture，连接配置在 `.git/oci-mirror-jwt-fixture/env`，与 README 的临时环境无关。不要停止 Zot、删除覆盖或运行临时环境的清理步骤；仅使用读取命令。宿主机和 Docker daemon 已能解析该域名并信任 fixture CA 时，直接使用宿主机上的 Skopeo 和 Docker：
 
 ```bash
