@@ -26,7 +26,7 @@ func newBlobTransferFailure(stage, reason string, offset int64, status int, err 
 	return &blobTransferFailure{stage: stage, reason: reason, offset: offset, upstreamStatus: status, err: err}
 }
 
-func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client, digest string, limit int64, exact, quotaBound bool, progress io.Writer) (int64, error) {
+func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client, digest string, limit int64, exact, quotaBound bool, progress io.Writer, partial *blobPartial) (int64, error) {
 	body := initial.Body
 	defer func() {
 		_ = body.Close()
@@ -34,8 +34,10 @@ func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client
 
 	// Both reads use the same stage, hash, and progress writer. The offset
 	// counted by io.Copy is the prefix all of those writers accepted.
-	h := sha256.New()
-	writers := [3]io.Writer{file, h, progress}
+	if partial.hash == nil {
+		partial.hash = sha256.New()
+	}
+	writers := [3]io.Writer{file, partial.hash, progress}
 	count := 2
 	if progress != nil {
 		count++
@@ -43,7 +45,8 @@ func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client
 	stage := io.MultiWriter(writers[:count]...)
 	stageName, status := "transfer", initial.StatusCode
 	readReason := "upstream_read_failed"
-	n, err := io.Copy(stage, io.LimitReader(blobReadSource{body}, limit))
+	copied, err := io.Copy(stage, io.LimitReader(blobReadSource{body}, limit-partial.size))
+	n := partial.size + copied
 	if readErr, ok := err.(blobReadError); ok {
 		err = readErr.error
 	} else if err != nil {
@@ -108,11 +111,25 @@ func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client
 				errors.New("upstream blob longer than allowed"))
 		}
 	}
-	if "sha256:"+hex.EncodeToString(h.Sum(nil)) != digest {
+	if "sha256:"+hex.EncodeToString(partial.hash.Sum(nil)) != digest {
 		return 0, newBlobTransferFailure("verify", "digest_mismatch", n, status,
 			errors.New("upstream blob digest mismatch"))
 	}
 	return n, nil
+}
+
+// A failed read can leave a usable prefix; a write, size or digest failure cannot.
+func checkpointOffset(err error, total int64) int64 {
+	var failure *blobTransferFailure
+	if !errors.As(err, &failure) || failure.offset <= 0 || failure.offset >= total {
+		return 0
+	}
+	switch failure.reason {
+	case "upstream_read_failed", "upstream_blob_short", "resume_request_canceled",
+		"resume_request_failed", "resume_status_rejected", "resume_response_rejected":
+		return failure.offset
+	}
+	return 0
 }
 
 // Tag non-EOF read errors so a failed stage write never causes a Range GET.
@@ -143,13 +160,17 @@ func requestBlobSuffix(initial *http.Request, client *http.Client, offset int64,
 	if err != nil {
 		return nil, errors.New("could not construct upstream blob resume request")
 	}
-	req.Header.Set("Range", "bytes="+strconv.FormatInt(offset, 10)+"-")
-	req.Header.Set("If-Range", etag)
+	setBlobRange(req, offset, etag)
 	resumeClient := *client
 	resumeClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 	return resumeClient.Do(req)
+}
+
+func setBlobRange(req *http.Request, offset int64, etag string) {
+	req.Header.Set("Range", "bytes="+strconv.FormatInt(offset, 10)+"-")
+	req.Header.Set("If-Range", etag)
 }
 
 func validBlobSuffix(resp *http.Response, offset, total int64, etag string) bool {

@@ -37,9 +37,9 @@ func (f *blobFlight) notifyLocked() {
 	}
 }
 
-func (f *blobFlight) startStreaming(reader *os.File, length int64) {
+func (f *blobFlight) startStreaming(reader *os.File, length, written int64) {
 	f.mu.Lock()
-	f.reader, f.length = reader, length
+	f.reader, f.length, f.written = reader, length, written
 	f.notifyLocked()
 	f.mu.Unlock()
 }

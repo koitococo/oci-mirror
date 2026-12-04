@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"errors"
 	"flag"
 	"sync"
@@ -88,21 +89,25 @@ func (l cacheLimits) validate() error {
 	return nil
 }
 
-// originUsage lives only while an upstream has active work, not per cached
-// repository or JWT scope. The caller holds a fetch slot through publication.
+// originUsage lives while an upstream has active work or staged bytes.
+// The caller holds a fetch slot through publication.
 type originUsage struct {
 	fetches int
 	staging int64
+	idle    int64
 }
 
 type fetchQuota struct {
-	limits cacheLimits
-	mu     sync.Mutex
-	work   sync.WaitGroup
-	closed bool
-	active int
-	staged int64
-	origin map[string]*originUsage
+	limits       cacheLimits
+	mu           sync.Mutex
+	work         sync.WaitGroup
+	closed       bool
+	active       int
+	staged       int64
+	origin       map[string]*originUsage
+	idle         int64
+	partials     map[cacheKey]*list.Element
+	partialOrder list.List
 }
 
 func (q *fetchQuota) acquire(origin string) (*originUsage, error) {
@@ -132,7 +137,7 @@ func (q *fetchQuota) release(origin string, u *originUsage) {
 	q.mu.Lock()
 	u.fetches--
 	q.active--
-	if u.fetches == 0 {
+	if u.fetches == 0 && u.staging == 0 {
 		delete(q.origin, origin)
 	}
 	q.mu.Unlock()
@@ -142,11 +147,8 @@ func (q *fetchQuota) release(origin string, u *originUsage) {
 func (q *fetchQuota) reserve(u *originUsage, size int64) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if size > q.limits.stagingBytes-q.staged {
-		return quotaLimit(errCacheFull, "cache-staging-bytes")
-	}
-	if size > q.limits.upstreamStagingBytes-u.staging {
-		return quotaLimit(errCacheFull, "cache-upstream-staging-bytes")
+	if err := q.makeStagingRoom(u, size, nil); err != nil {
+		return err
 	}
 	q.staged += size
 	u.staging += size
@@ -165,4 +167,7 @@ func (q *fetchQuota) close() {
 	q.closed = true
 	q.mu.Unlock()
 	q.work.Wait()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.evictPartials(nil, nil, q.idle)
 }

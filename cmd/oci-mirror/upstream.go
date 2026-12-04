@@ -27,6 +27,10 @@ func upstreamRedirect(next *http.Request, via []*http.Request) error {
 }
 
 func getUpstream(ctx context.Context, client *http.Client, repo name.Repository, kind, ref, accept string) (*http.Response, error) {
+	return requestUpstream(ctx, client, repo, kind, ref, accept, nil)
+}
+
+func requestUpstream(ctx context.Context, client *http.Client, repo name.Repository, kind, ref, accept string, partial *blobPartial) (*http.Response, error) {
 	const stage = "upstream_request"
 	u := url.URL{Scheme: "https", Host: repo.RegistryStr(), Path: "/v2/" + repo.RepositoryStr() + "/" + kind + "/" + ref}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -36,11 +40,16 @@ func getUpstream(ctx context.Context, client *http.Client, repo name.Repository,
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
+	ranged := partial != nil && partial.size > 0
+	if ranged {
+		setBlobRange(req, partial.size, partial.etag)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, diagnoseAt(stage, err)
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK &&
+		!(ranged && (resp.StatusCode == http.StatusPartialContent || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable)) {
 		resp.Body.Close()
 		return nil, diagnoseFailure(stage, "upstream_http_status", &upstreamStatus{resp.StatusCode}, appendUpstreamHost(nil, resp.Request)...)
 	}
@@ -132,15 +141,17 @@ func newPublicTransport(privateDNSHosts map[string]struct{}) http.RoundTripper {
 	return publicTransport{base}
 }
 
-var publicIPv6 = netip.MustParsePrefix("2000::/3")
-var specialNetworks = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("2001::/23"),
-	netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("3fff::/20"),
-}
+var (
+	publicIPv6      = netip.MustParsePrefix("2000::/3")
+	specialNetworks = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("2001::/23"),
+		netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("3fff::/20"),
+	}
+)
 
 func publicIP(ip netip.Addr) bool {
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || (ip.Is6() && !publicIPv6.Contains(ip)) {

@@ -358,8 +358,8 @@ func (c *mirrorCache) joinBlobFlight(repo resolvedRepository, key cacheKey) *blo
 			}
 			slog.Log(c.ctx, level, "blob_download_failed", attrs...)
 		}
-		// Staging is closed and quotas are released. Retire the flight before
-		// notifying waiters so an immediate retry cannot join a failed flight.
+		// All staging ownership has been settled. Retire the flight before
+		// notifying waiters so an immediate retry can claim its checkpoint.
 		c.blobMu.Lock()
 		delete(c.blobTasks, key)
 		flight.finish(err)
@@ -446,6 +446,27 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 		return expected, err
 	}
 	defer release()
+	stage = "quota_reserve"
+	partial, err := c.quota.claimPartial(key, repo.logicalRegistry, usage, expected)
+	if err != nil {
+		return expected, err
+	}
+	reserved, keepPartial := partial.total, partial.size > 0
+	discardStaging := func() {
+		if partial.path != "" {
+			_ = os.Remove(partial.path)
+		}
+		if reserved > 0 {
+			c.quota.releaseStaging(usage, reserved)
+		}
+		partial, reserved = blobPartial{}, 0
+	}
+	defer func() {
+		if keepPartial && c.ctx.Err() == nil && c.quota.savePartial(key, repo.logicalRegistry, usage, partial, reserved) {
+			return
+		}
+		discardStaging()
+	}()
 	stage = "upstream_get"
 	requestCtx := ctx
 	minRate := c.quota.limits.blobMinBytesPerSecond
@@ -454,10 +475,23 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 		requestCtx, cancelRate = context.WithCancelCause(ctx)
 		defer cancelRate(nil)
 	}
-	resp, err := getUpstream(requestCtx, client, repo.source, "blobs", key.reference, "")
+	resp, err := requestUpstream(requestCtx, client, repo.source, "blobs", key.reference, "", &partial)
 	if err != nil {
 		return expected, err
 	}
+	if keepPartial && !validBlobSuffix(resp, partial.size, partial.total, partial.etag) {
+		keepPartial = false
+		discardStaging()
+		// An origin that ignores Range can supply the replacement full body.
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			resp, err = getUpstream(requestCtx, client, repo.source, "blobs", key.reference, "")
+			if err != nil {
+				return expected, err
+			}
+		}
+	}
+	keepPartial = false
 	status = resp.StatusCode
 	defer func() {
 		if resp != nil {
@@ -465,7 +499,9 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 		}
 	}()
 	stage = "validate_length"
-	if known && resp.ContentLength >= 0 && expected != resp.ContentLength {
+	if partial.size > 0 {
+		expected, known = partial.total, true
+	} else if known && resp.ContentLength >= 0 && expected != resp.ContentLength {
 		return expected, diagnoseFailure(stage, "length_mismatch",
 			errors.New("upstream blob length does not match the Manifest"), appendUpstreamHost([]any{"bytes_actual", resp.ContentLength}, resp.Request)...)
 	}
@@ -484,17 +520,31 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 		}
 		limit = expected
 	}
-	if err := c.quota.reserve(usage, limit); err != nil {
-		return expected, err
+	if reserved == 0 {
+		if err := c.quota.reserve(usage, limit); err != nil {
+			return expected, err
+		}
+		reserved = limit
 	}
-	defer c.quota.releaseStaging(usage, limit)
 	stage = "staging_create"
-
-	file, err := os.CreateTemp(c.staging, "blob-")
+	var file *os.File
+	if partial.size > 0 {
+		file, err = os.OpenFile(partial.path, os.O_WRONLY|os.O_APPEND, 0)
+		if err == nil {
+			err = checkBlobFile(partial.path, partial.size, file.Stat)
+		}
+	} else {
+		file, err = os.CreateTemp(c.staging, "blob-")
+		if err == nil {
+			partial.path = file.Name()
+		}
+	}
 	if err != nil {
+		if file != nil {
+			_ = file.Close()
+		}
 		return expected, cacheStorageError(err)
 	}
-	defer os.Remove(file.Name())
 	// Close the shared staging reader before removing the stage and releasing
 	// its reservation. No downstream network write holds that descriptor.
 	defer flight.closeStaging()
@@ -506,7 +556,7 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 			_ = file.Close()
 			return expected, cacheStorageError(err)
 		}
-		flight.startStreaming(reader, expected)
+		flight.startStreaming(reader, expected, partial.size)
 		progress = blobProgress{flight}
 	}
 	initial := resp
@@ -515,7 +565,8 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 	if cancelRate != nil {
 		progress = watchBlobRate(requestCtx, cancelRate, minRate, progress)
 	}
-	n, err := copyVerifiedBlob(file, initial, client, key.reference, limit, known, limitDimension != blobMaxBytesFlag, progress)
+	n, err := copyVerifiedBlob(file, initial, client, key.reference, limit, known, limitDimension != blobMaxBytesFlag, progress, &partial)
+	resumable := checkpointOffset(err, expected)
 	offset = n
 	if cancelRate != nil {
 		cancelRate(nil) // End the rate check before syncing or publishing.
@@ -530,7 +581,12 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 		}
 	}
 	if err != nil {
-		_ = file.Close()
+		if closeErr := file.Close(); closeErr == nil && resumable > 0 && blobIdentityEncoding(initial) {
+			if etag := blobStrongETag(initial.Header); etag != "" {
+				partial.size, partial.total, partial.etag = resumable, expected, etag
+				keepPartial = true
+			}
+		}
 		if errors.Is(err, errCacheFull) {
 			err = quotaLimit(err, limitDimension)
 		}
