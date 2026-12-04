@@ -391,8 +391,12 @@ func serveVerifiedBlob(w http.ResponseWriter, r *http.Request, digest string, f 
 }
 
 func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight *blobFlight) (expected int64, result error) {
-	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Minute)
-	defer cancel()
+	ctx := c.ctx
+	if timeout := c.quota.limits.blobDownloadTimeout; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	stage, reason := "cache_open", ""
 	expected = -1
 	offset, status := int64(-1), 0
@@ -443,7 +447,14 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 	}
 	defer release()
 	stage = "upstream_get"
-	resp, err := getUpstream(ctx, client, repo.source, "blobs", key.reference, "")
+	requestCtx := ctx
+	minRate := c.quota.limits.blobMinBytesPerSecond
+	var cancelRate context.CancelCauseFunc
+	if minRate > 0 {
+		requestCtx, cancelRate = context.WithCancelCause(ctx)
+		defer cancelRate(nil)
+	}
+	resp, err := getUpstream(requestCtx, client, repo.source, "blobs", key.reference, "")
 	if err != nil {
 		return expected, err
 	}
@@ -501,8 +512,23 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 	initial := resp
 	resp = nil // The transfer owns the initial body, including on a resume.
 	stage = "transfer"
+	if cancelRate != nil {
+		progress = watchBlobRate(requestCtx, cancelRate, minRate, progress)
+	}
 	n, err := copyVerifiedBlob(file, initial, client, key.reference, limit, known, limitDimension != blobMaxBytesFlag, progress)
 	offset = n
+	if cancelRate != nil {
+		cancelRate(nil) // End the rate check before syncing or publishing.
+		if context.Cause(requestCtx) == errBlobTooSlow {
+			failureStage := stage
+			if err != nil {
+				failure := blobFailure(err)
+				failureStage, offset, status = failure.stage, failure.offset, failure.upstreamStatus
+			}
+			err = newBlobTransferFailure(failureStage, "blob_download_too_slow", offset, status,
+				diagnoseFailure(failureStage, "blob_download_too_slow", errBlobTooSlow, "min_bytes_per_second", minRate))
+		}
+	}
 	if err != nil {
 		_ = file.Close()
 		if errors.Is(err, errCacheFull) {

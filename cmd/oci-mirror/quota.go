@@ -35,6 +35,8 @@ type cacheLimits struct {
 	stagingBytes, upstreamStagingBytes int64
 	fetches, upstreamFetches           int
 	manifestTTL, blobTTL               time.Duration
+	blobDownloadTimeout                time.Duration
+	blobMinBytesPerSecond              int64
 }
 
 func cacheLimitFlags() *cacheLimits {
@@ -44,6 +46,8 @@ func cacheLimitFlags() *cacheLimits {
 	flag.DurationVar(&l.manifestTTL, "cache-manifest-ttl", 0, "maximum Manifest freshness before fetching upstream again (0 disables expiration)")
 	flag.Int64Var(&l.blobBytes, "cache-blob-bytes", 16<<30, "hard limit on published Blob payload bytes")
 	flag.Int64Var(&l.maxBlobBytes, blobMaxBytesFlag, 0, "maximum bytes per upstream Blob download (0 disables the per-Blob limit)")
+	flag.DurationVar(&l.blobDownloadTimeout, "cache-blob-download-timeout", 0, "total upstream Blob download timeout (0 disables the total timeout)")
+	flag.Int64Var(&l.blobMinBytesPerSecond, "cache-blob-min-bytes-per-second", 10<<10, "minimum average Blob download bytes per second in each one-minute window (0 disables)")
 	flag.IntVar(&l.blobEntries, "cache-blob-entries", 10000, "hard limit on published Blob records")
 	flag.Int64Var(&l.blobSoftBytes, "cache-blob-soft-bytes", 0, "Blob byte eviction target (0 uses the hard limit)")
 	flag.IntVar(&l.blobSoftEntries, "cache-blob-soft-entries", 0, "Blob record eviction target (0 uses the hard limit)")
@@ -62,6 +66,12 @@ func (l cacheLimits) validate() error {
 	}
 	if l.maxBlobBytes < 0 {
 		return errors.New(blobMaxBytesFlag + " must not be negative")
+	}
+	if l.blobDownloadTimeout < 0 {
+		return errors.New("cache-blob-download-timeout must not be negative")
+	}
+	if l.blobMinBytesPerSecond < 0 {
+		return errors.New("cache-blob-min-bytes-per-second must not be negative")
 	}
 	if l.manifestTTL < 0 {
 		return errors.New("cache-manifest-ttl must not be negative")
