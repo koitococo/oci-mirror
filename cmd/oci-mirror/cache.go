@@ -565,7 +565,10 @@ func (c *mirrorCache) downloadBlob(repo resolvedRepository, key cacheKey, flight
 	if cancelRate != nil {
 		progress = watchBlobRate(requestCtx, cancelRate, minRate, progress)
 	}
-	n, err := copyVerifiedBlob(file, initial, client, key.reference, limit, known, limitDimension != blobMaxBytesFlag, progress, &partial)
+	resume := func(offset int64, etag string) (*http.Response, error) {
+		return requestUpstream(requestCtx, client, repo.source, "blobs", key.reference, "", &blobPartial{size: offset, etag: etag})
+	}
+	n, err := copyVerifiedBlob(requestCtx, file, initial, resume, key.reference, limit, known, limitDimension != blobMaxBytesFlag, progress, &partial)
 	resumable := checkpointOffset(err, expected)
 	offset = n
 	if cancelRate != nil {

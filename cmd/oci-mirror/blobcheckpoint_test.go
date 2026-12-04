@@ -35,6 +35,7 @@ func TestBlobCrossFlightCheckpoint(t *testing.T) {
 	prefix := exchange{uri: canonical, status: http.StatusOK, length: 6, body: "ab"}
 	failedResume := exchange{uri: canonical, byteRange: "bytes=2-"}
 	suffix := exchange{uri: canonical, byteRange: "bytes=2-", status: http.StatusPartialContent, contentRange: "bytes 2-5/6", length: 4, body: "cdef"}
+	failedAtFour := exchange{uri: canonical, byteRange: "bytes=4-"}
 	for _, tc := range []struct {
 		name    string
 		flights [][]exchange
@@ -45,7 +46,7 @@ func TestBlobCrossFlightCheckpoint(t *testing.T) {
 				{
 					{uri: canonical, status: http.StatusTemporaryRedirect},
 					{uri: signed, status: http.StatusOK, length: 6, body: "ab"},
-					{uri: signed, byteRange: "bytes=2-"},
+					failedResume, failedResume, failedResume,
 				},
 				{
 					{uri: canonical, byteRange: "bytes=2-", status: http.StatusTemporaryRedirect, location: fresh},
@@ -56,28 +57,28 @@ func TestBlobCrossFlightCheckpoint(t *testing.T) {
 		{
 			name: "invalid content range falls back to full GET",
 			flights: [][]exchange{
-				{prefix, failedResume},
+				{prefix, failedResume, failedResume, failedResume},
 				{{uri: canonical, byteRange: "bytes=2-", status: http.StatusPartialContent, contentRange: "bytes 1-5/6", length: 5, body: "bcdef"}, full},
 			},
 		},
 		{
 			name: "range ignored uses full response without another GET",
 			flights: [][]exchange{
-				{prefix, failedResume},
+				{prefix, failedResume, failedResume, failedResume},
 				{{uri: canonical, byteRange: "bytes=2-", status: http.StatusOK, length: 6, body: blob}},
 			},
 		},
 		{
 			name: "unsatisfiable range falls back to full GET",
 			flights: [][]exchange{
-				{prefix, failedResume},
+				{prefix, failedResume, failedResume, failedResume},
 				{{uri: canonical, byteRange: "bytes=2-", status: http.StatusRequestedRangeNotSatisfiable}, full},
 			},
 		},
 		{
 			name: "changed validator falls back to full GET",
 			flights: [][]exchange{
-				{prefix, failedResume},
+				{prefix, failedResume, failedResume, failedResume},
 				{{uri: canonical, byteRange: "bytes=2-", status: http.StatusPartialContent, contentRange: "bytes 2-5/6", length: 4, body: "cdef", responseETag: `"version-2"`}, full},
 			},
 		},
@@ -91,7 +92,7 @@ func TestBlobCrossFlightCheckpoint(t *testing.T) {
 		{
 			name: "failed retry before headers preserves checkpoint",
 			flights: [][]exchange{
-				{prefix, failedResume},
+				{prefix, failedResume, failedResume, failedResume},
 				{failedResume},
 				{suffix},
 			},
@@ -99,14 +100,14 @@ func TestBlobCrossFlightCheckpoint(t *testing.T) {
 		{
 			name: "interrupted immediate suffix advances retained offset",
 			flights: [][]exchange{
-				{prefix, {uri: canonical, byteRange: "bytes=2-", status: http.StatusPartialContent, contentRange: "bytes 2-5/6", length: 4, body: "cd"}},
+				{prefix, {uri: canonical, byteRange: "bytes=2-", status: http.StatusPartialContent, contentRange: "bytes 2-5/6", length: 4, body: "cd"}, failedAtFour, failedAtFour},
 				{{uri: canonical, byteRange: "bytes=4-", status: http.StatusPartialContent, contentRange: "bytes 4-5/6", length: 2, body: "ef"}},
 			},
 		},
 		{
 			name: "digest mismatch discards checkpoint without publishing",
 			flights: [][]exchange{
-				{prefix, failedResume},
+				{prefix, failedResume, failedResume, failedResume},
 				{{uri: canonical, byteRange: "bytes=2-", status: http.StatusPartialContent, contentRange: "bytes 2-5/6", length: 4, body: "cdeg"}},
 				{full},
 			},
@@ -139,7 +140,7 @@ func TestBlobCrossFlightCheckpoint(t *testing.T) {
 						r.Method, r.URL, r.Header.Get("Range"), r.Header.Get("If-Range"), registry, step.uri, step.byteRange, wantIfRange)
 				}
 				if step.status == 0 {
-					return nil, errors.New("fixture: upstream connection lost before headers")
+					return nil, io.ErrUnexpectedEOF
 				}
 				resp.StatusCode = step.status
 				if step.status == http.StatusTemporaryRedirect {

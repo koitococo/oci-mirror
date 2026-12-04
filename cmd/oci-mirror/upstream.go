@@ -26,12 +26,18 @@ func upstreamRedirect(next *http.Request, via []*http.Request) error {
 	return nil
 }
 
+type upstreamFullBlobKey struct{}
+
 func getUpstream(ctx context.Context, client *http.Client, repo name.Repository, kind, ref, accept string) (*http.Response, error) {
 	return requestUpstream(ctx, client, repo, kind, ref, accept, nil)
 }
 
 func requestUpstream(ctx context.Context, client *http.Client, repo name.Repository, kind, ref, accept string, partial *blobPartial) (*http.Response, error) {
 	const stage = "upstream_request"
+	ranged := partial != nil && partial.size > 0
+	if kind == "blobs" && !ranged {
+		ctx = context.WithValue(ctx, upstreamFullBlobKey{}, true)
+	}
 	u := url.URL{Scheme: "https", Host: repo.RegistryStr(), Path: "/v2/" + repo.RepositoryStr() + "/" + kind + "/" + ref}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -40,7 +46,6 @@ func requestUpstream(ctx context.Context, client *http.Client, repo name.Reposit
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	ranged := partial != nil && partial.size > 0
 	if ranged {
 		setBlobRange(req, partial.size, partial.etag)
 	}
@@ -75,7 +80,10 @@ func checkUpstreamHost(host string) error {
 	return nil
 }
 
-type publicTransport struct{ transport *http.Transport }
+type publicTransport struct {
+	transport *http.Transport
+	fullBlob  *http.Transport
+}
 
 var (
 	errPublicURL  = errors.New("upstream URL must use HTTPS/443 with a DNS hostname or IP address")
@@ -90,6 +98,9 @@ func (p publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if err := checkUpstreamHost(u.Hostname()); err != nil {
 		return nil, err
+	}
+	if req.Context().Value(upstreamFullBlobKey{}) != nil {
+		return p.fullBlob.RoundTrip(req)
 	}
 	return p.transport.RoundTrip(req)
 }
@@ -138,7 +149,10 @@ func newPublicTransport(privateDNSHosts map[string]struct{}) http.RoundTripper {
 		}
 		return nil, dialErr
 	}
-	return publicTransport{base}
+	// Transport timeouts are set per connection pool, not per request.
+	fullBlob := base.Clone()
+	fullBlob.ResponseHeaderTimeout = 60 * time.Second
+	return publicTransport{transport: base, fullBlob: fullBlob}
 }
 
 var (

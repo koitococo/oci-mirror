@@ -53,7 +53,7 @@ func TestCopyVerifiedBlobUnknownLengthAtLimit(t *testing.T) {
 			}
 			defer file.Close()
 			upstream := &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(strings.NewReader(tc.body))}
-			n, err := copyVerifiedBlob(file, upstream, nil, digest, 3, false, tc.quotaBound, nil, &blobPartial{})
+			n, err := copyVerifiedBlob(t.Context(), file, upstream, nil, digest, 3, false, tc.quotaBound, nil, &blobPartial{})
 			if !tc.wantExcess {
 				if err != nil || n != 3 {
 					t.Fatalf("written = %d, error = %v; want 3, nil", n, err)

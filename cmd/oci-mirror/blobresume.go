@@ -1,14 +1,17 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // blobTransferFailure carries diagnostic metadata without changing the cause.
@@ -26,14 +29,19 @@ func newBlobTransferFailure(stage, reason string, offset int64, status int, err 
 	return &blobTransferFailure{stage: stage, reason: reason, offset: offset, upstreamStatus: status, err: err}
 }
 
-func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client, digest string, limit int64, exact, quotaBound bool, progress io.Writer, partial *blobPartial) (int64, error) {
+const (
+	blobResumeAttempts = 3
+	blobResumeProgress = 1 << 20
+)
+
+func copyVerifiedBlob(ctx context.Context, file *os.File, initial *http.Response, resume func(int64, string) (*http.Response, error), digest string, limit int64, exact, quotaBound bool, progress io.Writer, partial *blobPartial) (int64, error) {
 	body := initial.Body
 	defer func() {
 		_ = body.Close()
 	}()
 
-	// Both reads use the same stage, hash, and progress writer. The offset
-	// counted by io.Copy is the prefix all of those writers accepted.
+	// All segments share the stage, hash, and progress writer. io.Copy counts
+	// only bytes accepted by all of them.
 	if partial.hash == nil {
 		partial.hash = sha256.New()
 	}
@@ -44,56 +52,65 @@ func copyVerifiedBlob(file *os.File, initial *http.Response, client *http.Client
 	}
 	stage := io.MultiWriter(writers[:count]...)
 	stageName, status := "transfer", initial.StatusCode
-	readReason := "upstream_read_failed"
-	copied, err := io.Copy(stage, io.LimitReader(blobReadSource{body}, limit-partial.size))
-	n := partial.size + copied
-	if readErr, ok := err.(blobReadError); ok {
-		err = readErr.error
-	} else if err != nil {
-		return 0, newBlobTransferFailure(stageName, "stage_write_failed", n, status, blobStageWriteError(err))
-	}
-	if err == nil && exact && n < limit {
-		err = errors.New("upstream blob shorter than expected")
-		readReason = "upstream_blob_short"
-	}
-	if err != nil {
-		etag := blobStrongETag(initial.Header)
-		if !exact || n <= 0 || n >= limit || etag == "" || !blobIdentityEncoding(initial) ||
-			initial.Request == nil || initial.Request.URL == nil || client == nil {
-			return 0, newBlobTransferFailure(stageName, readReason, n, status, err)
+	etag := blobStrongETag(initial.Header)
+	canResume := exact && etag != "" && blobIdentityEncoding(initial) && resume != nil
+	n := partial.size
+	var retryOffset int64
+	attempts := 0
+	for {
+		copied, err := io.Copy(stage, io.LimitReader(blobReadSource{body}, limit-n))
+		n += copied
+		reason := "upstream_read_failed"
+		if readErr, ok := err.(blobReadError); ok {
+			err = readErr.error
+		} else if err != nil {
+			return 0, newBlobTransferFailure(stageName, "stage_write_failed", n, status, blobStageWriteError(err))
+		} else if exact && n < limit {
+			err = io.ErrUnexpectedEOF
+			reason = "upstream_blob_short"
 		}
-		if err := initial.Request.Context().Err(); err != nil {
-			return 0, newBlobTransferFailure("resume", "resume_request_canceled", n, 0, err)
+		if err == nil {
+			break
+		}
+		if !canResume || n <= 0 || n >= limit {
+			return 0, newBlobTransferFailure(stageName, reason, n, status, err)
+		}
+		if attempts == 0 || n-retryOffset >= blobResumeProgress {
+			retryOffset, attempts = n, 0
 		}
 		_ = body.Close()
-		// The deferred close now belongs to the resumed segment, if any.
 		body = http.NoBody
-		resume, err := requestBlobSuffix(initial.Request, client, n, etag)
-		if err != nil {
-			return 0, newBlobTransferFailure("resume", "resume_request_failed", n, 0, err)
-		}
-		body = resume.Body
-		stageName, status = "resume", resume.StatusCode
-		if !validBlobSuffix(resume, n, limit, etag) {
-			reason := "resume_response_rejected"
-			if status != http.StatusPartialContent {
-				reason = "resume_status_rejected"
+		for {
+			if canceled := ctx.Err(); canceled != nil {
+				return 0, newBlobTransferFailure("resume", "resume_request_canceled", n, 0, canceled)
 			}
-			return 0, newBlobTransferFailure(stageName, reason, n, status,
-				errors.New("upstream blob resume response does not match the requested suffix"))
-		}
-		remaining := limit - n
-		copied, err := io.Copy(stage, io.LimitReader(blobReadSource{body}, remaining))
-		n += copied
-		if readErr, ok := err.(blobReadError); ok {
-			return 0, newBlobTransferFailure(stageName, "upstream_read_failed", n, status, readErr.error)
-		}
-		if err != nil {
-			return 0, newBlobTransferFailure(stageName, "stage_write_failed", n, status, blobStageWriteError(err))
-		}
-		if copied != remaining {
-			return 0, newBlobTransferFailure(stageName, "upstream_blob_short", n, status,
-				errors.New("upstream blob resume response shorter than expected"))
+			if attempts == blobResumeAttempts {
+				return 0, newBlobTransferFailure(stageName, reason, n, status, err)
+			}
+			attempts++
+			stageName = "resume"
+			suffix, requestErr := resume(n, etag)
+			if requestErr != nil {
+				status = fetchUpstreamStatus(requestErr)
+				reason, err = "resume_request_failed", requestErr
+				if retryableBlobResumeRequest(requestErr, status) {
+					continue
+				}
+				if status != 0 {
+					reason = "resume_status_rejected"
+				}
+				return 0, newBlobTransferFailure(stageName, reason, n, status, err)
+			}
+			body, status = suffix.Body, suffix.StatusCode
+			if !validBlobSuffix(suffix, n, limit, etag) {
+				reason := "resume_response_rejected"
+				if status != http.StatusPartialContent {
+					reason = "resume_status_rejected"
+				}
+				return 0, newBlobTransferFailure(stageName, reason, n, status,
+					errors.New("upstream blob resume response does not match the requested suffix"))
+			}
+			break
 		}
 	}
 
@@ -153,19 +170,21 @@ func blobStageWriteError(err error) error {
 	return err
 }
 
-func requestBlobSuffix(initial *http.Request, client *http.Client, offset int64, etag string) (*http.Response, error) {
-	// Use the effective URL (possibly a signed CDN URL), but not the old
-	// headers. Authentication and egress policy still belong to the transport.
-	req, err := http.NewRequestWithContext(initial.Context(), http.MethodGet, initial.URL.String(), nil)
-	if err != nil {
-		return nil, errors.New("could not construct upstream blob resume request")
+func retryableBlobResumeRequest(err error, status int) bool {
+	switch status {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	case 0:
+		var network net.Error
+		var dns *net.DNSError
+		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) ||
+			errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) ||
+			errors.As(err, &dns) && dns.IsTemporary ||
+			errors.As(err, &network) && network.Timeout()
+	default:
+		return false
 	}
-	setBlobRange(req, offset, etag)
-	resumeClient := *client
-	resumeClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	return resumeClient.Do(req)
 }
 
 func setBlobRange(req *http.Request, offset int64, etag string) {
