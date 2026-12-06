@@ -146,7 +146,7 @@ Zot 2.1.23、Distribution 2.8.3 和 Distribution 3.1.2 各跑 31 组直连与经
 
 | 路由 | 实际后端行为（Mirror 透传） |
 | --- | --- |
-| `tags/list` | Zot 和 Distribution 3.1.2 按查询分页；2.8.3 在本次请求中返回两个 Tag。未在本地登记的公网同名仓库返回本地 `404`，不拼接公网标签。 |
+| `tags/list` | Zot 和 Distribution 3.1.2 按查询分页；2.8.3 在本次请求中返回两个 Tag。Mirror 对显式指定 Registry 的仓库仅在可信本地缺失时回源，不合并公网与本地标签；短名保持本地视图。 |
 | `/v2/_catalog` | 三个后端均验证分页、末页和 Basic 鉴权挑战。 |
 | `/v2/<name>/referrers/<digest>` | Zot 返回真实 OCI referrer，`artifactType` 精确筛选并保留 `OCI-Filters-Applied`。两版 stock Distribution 不提供该路由，原样返回 `404`；v3 的附件 Manifest 本身可写可读。 |
 | `/v2/_zot/ext/mgmt` | Zot 的只读配置返回、错误凭据 `401`、查询和子路径行为均与直连一致；未将 Zot 允许匿名读取的配置误判为 Mirror 授权。Distribution 返回 `404`。 |

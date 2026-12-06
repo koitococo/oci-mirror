@@ -49,6 +49,7 @@ func checkBackendMiss(resp *http.Response, read readRequest, transport backendTr
 		return backendMissDecision{reason: reason}
 	}
 	original := resp.Request
+	probeURL := original.URL
 	// A manifest HEAD has no wire body, so corroborate with a typed GET.
 	method := http.MethodGet
 	if original.Method == http.MethodGet {
@@ -56,9 +57,21 @@ func checkBackendMiss(resp *http.Response, read readRequest, transport backendTr
 		if miss == notBackendMiss {
 			return backendMissDecision{reason: "typed_miss_mismatch"}
 		}
-		// Zot v2.1.15 GetManifest also maps ErrRepoBadVersion to 404
-		// NAME_UNKNOWN. Its CheckManifest returns 500, disambiguating it.
-		if read.kind != "manifests" || miss != zotNameMiss {
+		if miss != zotNameMiss {
+			return backendMissDecision{}
+		}
+		switch read.kind {
+		case "tags":
+			// Older Zot releases map tag storage errors to NAME_UNKNOWN.
+			// Manifest HEAD consults the same index but distinguishes faults.
+			u := *original.URL
+			u.Path = strings.TrimSuffix(u.Path, "/tags/list") + "/manifests/latest"
+			u.RawPath, u.RawQuery, u.ForceQuery = "", "", false
+			probeURL = &u
+		case "manifests":
+			// Zot v2.1.15 GetManifest maps ErrRepoBadVersion to NAME_UNKNOWN.
+			// CheckManifest returns 500 for that error.
+		default:
 			return backendMissDecision{}
 		}
 		method = http.MethodHead
@@ -66,7 +79,7 @@ func checkBackendMiss(resp *http.Response, read readRequest, transport backendTr
 
 	probe := &http.Request{
 		Method: method,
-		URL:    original.URL,
+		URL:    probeURL,
 		Host:   original.Host,
 		Header: original.Header.Clone(),
 	}

@@ -101,10 +101,13 @@ func (retry backendRetry) applies(err error) bool {
 
 func (c *mirrorCache) serve(w http.ResponseWriter, r *http.Request, read readRequest, retry backendRetry) {
 	w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
-	if read.kind == "manifests" {
+	switch read.kind {
+	case "manifests":
 		c.serveManifest(w, r, read.repository, read.reference, retry)
-	} else {
+	case "blobs":
 		c.serveBlob(w, r, read.repository, read.reference, retry)
+	case "tags":
+		c.serveTags(w, r, read.repository)
 	}
 }
 
@@ -114,7 +117,7 @@ func (c *mirrorCache) serveManifest(w http.ResponseWriter, r *http.Request, repo
 	m, err := c.manifests.get(r.Context(), key)
 	if err != nil {
 		setRequestCache(r.Context(), "error")
-		manifestRequestFailed(w, r, repo, ref, diagnoseAt("manifest_lookup", cacheStorageError(err)), nil)
+		readFetchFailed(w, r, repo, "manifests", ref, diagnoseAt("manifest_lookup", cacheStorageError(err)), nil)
 		return
 	}
 	if m == nil {
@@ -133,7 +136,7 @@ func (c *mirrorCache) serveManifest(w http.ResponseWriter, r *http.Request, repo
 		defer cancel()
 		m, err = c.fetchManifest(ctx, repo, key, allowed)
 		if err != nil {
-			manifestRequestFailed(w, r, repo, ref, err, retry)
+			readFetchFailed(w, r, repo, "manifests", ref, err, retry)
 			return
 		}
 	} else {
@@ -648,9 +651,13 @@ func manifestValidationFailure(resp *http.Response, reason string, err error, fi
 	return &diagnosticError{stage: "manifest_validate", reason: reason, upstreamStatus: resp.StatusCode, err: err, fields: appendUpstreamHost(fields, resp.Request)}
 }
 
-func manifestRequestFailed(w http.ResponseWriter, r *http.Request, repo resolvedRepository, ref string, err error, retry backendRetry) {
-	status, code, message := fetchFailureResponse("manifests", err)
-	stage, reason := diagnosticDetails(err, "manifest_fetch")
+func readFetchFailed(w http.ResponseWriter, r *http.Request, repo resolvedRepository, kind, ref string, err error, retry backendRetry) {
+	status, code, message := fetchFailureResponse(kind, err)
+	event, fallbackStage := "manifest_request_failed", "manifest_fetch"
+	if kind == "tags" {
+		event, fallbackStage = "tags_request_failed", "tags_fetch"
+	}
+	stage, reason := diagnosticDetails(err, fallbackStage)
 	ctx := r.Context()
 	attrs := []any{
 		"request_id", requestID(ctx), "repository", repo.downstream, "reference", ref,
@@ -677,7 +684,7 @@ func manifestRequestFailed(w http.ResponseWriter, r *http.Request, repo resolved
 	case errors.Is(err, errBusy), errors.Is(err, errCacheFull):
 		level = slog.LevelInfo
 	}
-	slog.Log(ctx, level, "manifest_request_failed", attrs...)
+	slog.Log(ctx, level, event, attrs...)
 	if useBackend {
 		retry()
 		return
@@ -715,7 +722,10 @@ func fetchFailureResponse(kind string, err error) (status int, code, message str
 		return http.StatusBadGateway, "UNAVAILABLE", "upstream rejected by egress policy"
 	case upstreamStatus == http.StatusNotFound:
 		code := "MANIFEST_UNKNOWN"
-		if kind == "blobs" {
+		switch kind {
+		case "tags":
+			code = "NAME_UNKNOWN"
+		case "blobs":
 			code = "BLOB_UNKNOWN"
 		}
 		return upstreamStatus, code, "content not found upstream"

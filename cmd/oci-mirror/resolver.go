@@ -126,7 +126,7 @@ func (p fallbackPolicy) rejection(repo resolvedRepository) string {
 // classify runs only after a candidate backend 404. Normalization chooses
 // the upstream without changing the backend's repository name or authority.
 func (p fallbackPolicy) classify(r *http.Request) (readRequest, string) {
-	if r.URL.RawQuery != "" || r.URL.ForceQuery || r.URL.EscapedPath() != r.URL.Path {
+	if r.URL.EscapedPath() != r.URL.Path {
 		return readRequest{}, ""
 	}
 	path, ok := strings.CutPrefix(r.URL.Path, "/v2/")
@@ -152,13 +152,28 @@ func (p fallbackPolicy) classify(r *http.Request) (readRequest, string) {
 		if r.Method != http.MethodGet || !digestPattern.MatchString(ref) {
 			return readRequest{}, ""
 		}
+	case "tags":
+		if r.Method != http.MethodGet || ref != "list" {
+			return readRequest{}, ""
+		}
+		if r.URL.RawQuery != "" {
+			if _, err := tagPageQuery(r.URL.RawQuery); err != nil {
+				return readRequest{}, ""
+			}
+		}
 	default:
+		return readRequest{}, ""
+	}
+	if kind != "tags" && (r.URL.RawQuery != "" || r.URL.ForceQuery) {
 		return readRequest{}, ""
 	}
 	repo, err := resolveRepository(path[:kindSep])
 	read := readRequest{kind: kind, reference: ref, repository: repo}
 	if err != nil {
 		return read, "invalid_repository"
+	}
+	if kind == "tags" && repo.implicitDockerHub {
+		return readRequest{}, ""
 	}
 	return read, p.rejection(repo)
 }

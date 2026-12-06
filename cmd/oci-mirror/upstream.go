@@ -33,15 +33,14 @@ func getUpstream(ctx context.Context, client *http.Client, repo name.Repository,
 }
 
 func requestUpstream(ctx context.Context, client *http.Client, repo name.Repository, kind, ref, accept string, partial *blobPartial) (*http.Response, error) {
-	const stage = "upstream_request"
 	ranged := partial != nil && partial.size > 0
 	if kind == "blobs" && !ranged {
 		ctx = context.WithValue(ctx, upstreamFullBlobKey{}, true)
 	}
-	u := url.URL{Scheme: "https", Host: repo.RegistryStr(), Path: "/v2/" + repo.RepositoryStr() + "/" + kind + "/" + ref}
+	u := upstreamResourceURL(repo, kind, ref)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, diagnoseFailure(stage, "request_construction_failed", err)
+		return nil, diagnoseFailure("upstream_request", "request_construction_failed", err)
 	}
 	if accept != "" {
 		req.Header.Set("Accept", accept)
@@ -49,6 +48,15 @@ func requestUpstream(ctx context.Context, client *http.Client, repo name.Reposit
 	if ranged {
 		setBlobRange(req, partial.size, partial.etag)
 	}
+	return doUpstream(client, req, ranged)
+}
+
+func upstreamResourceURL(repo name.Repository, kind, ref string) url.URL {
+	return url.URL{Scheme: "https", Host: repo.RegistryStr(), Path: "/v2/" + repo.RepositoryStr() + "/" + kind + "/" + ref}
+}
+
+func doUpstream(client *http.Client, req *http.Request, ranged bool) (*http.Response, error) {
+	const stage = "upstream_request"
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, diagnoseAt(stage, err)

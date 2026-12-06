@@ -175,6 +175,8 @@ kill -0 "$mirror_pid"
 
 短名（如 `run-npu/ssh-helper`）隐式回源 Docker Hub 时，如果 Hub 最终返回非 `200` 的 HTTP 状态，且 Mirror 尚未向客户端开始发送响应，则重新查询本地后端并返回它的结果（包括 `404`）。本地原有命中、认证或后端错误不会触发回源；显式指定 `docker.io/…` 的请求仍按通常的回源错误语义处理。DNS、连接、缓存或内容校验错误不属于此规则。
 
+显式指定上游 Registry 的仓库可列出实时上游标签，例如 `skopeo inspect docker://mirror.local/docker.io/library/alpine`。标签列表先查后端，只在仓库可信缺失且策略允许时回源；不合并本地与上游标签，不写入 Mirror 缓存。分页仍访问 Mirror。`alpine`、`library/alpine` 等未指定 Registry 的仓库只返回本地标签列表。
+
 上游连接池和同仓库 pull token 可复用；速率与鉴权上下文数有界，见[出站参数](docs/poc.md#上游认证与出站策略)。
 
 ### 可选上游认证
@@ -231,6 +233,7 @@ Mirror 为每个请求生成 `X-Request-ID`，在响应中返回并传给可信�
 | `backend_response_failed` / `backend_transport_failed` | 后端返回 `5xx`，或 Mirror 未能完成后端 HTTP 请求。`source` 区分主请求和缺失确认；传输失败记录经过分类的 `reason`，不记录原始错误。 |
 | `backend_fallback_skipped` | 后端 `404` 被原样返回。`reason` 区分 Registry 策略、无法识别的缺失响应和补探测没有确认；有探测时查看 `probe_method`、`probe_status` 或 `error_reason`。 |
 | `manifest_request_failed` | `stage` 区分匿名鉴权初始化、刷新、限速等待、资源请求、正文读取和 Manifest 校验。`response_status` 是客户端收到的状态，与实际 `upstream_status` 分开；例如上游返回 `200` 但 digest 不匹配时，客户端仍收到 `502`。 |
+| `tags_request_failed` | 标签回源失败；检查 `stage`、`reason`、`upstream_status` 和 `response_status`。 |
 | `blob_request_failed` / `blob_response_aborted` | Blob 响应未能完成。用 `request_id` 找到对应 `flight_id`；截断事件还记录 `stage`、`bytes_sent` 和 `bytes_expected`。`reason=producer_failed` 时到下载事件查根因。热 Blob 打开失败没有 `flight_id`，按 `request_id` 和 `stage` 区分目录查询、文件打开、校验和访问时间更新。 |
 | `blob_download_failed` | 每个共享下载只记录一次失败根因。按 `flight_id` 查询 `stage`、`reason`、digest，以及已知的下载偏移和上游状态。配额拒绝在这条下载事件或 `manifest_request_failed` 中以 INFO 记录，`limit` 对应具体 CLI 参数（不含 `-`）；普通上游缺失和客户端取消不做默认告警。 |
 
