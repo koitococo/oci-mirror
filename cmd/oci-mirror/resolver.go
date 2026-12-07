@@ -17,7 +17,7 @@ const (
 )
 
 type resolvedRepository struct {
-	downstream        string // Zot and its authorization always see precisely this name.
+	downstream        string // Repository used for Zot authorization and Mirror cache scope.
 	logicalRegistry   string
 	source            name.Repository
 	implicitDockerHub bool
@@ -100,19 +100,25 @@ type fallbackPolicy struct {
 	allowed, denied, localOnlyPrefixes map[string]struct{}
 }
 
-func (p fallbackPolicy) rejection(repo resolvedRepository) string {
+func (p fallbackPolicy) localOnly(repository string) bool {
 	if len(p.localOnlyPrefixes) != 0 {
-		// Look up only complete namespace components of the original name.
-		for parent := repo.downstream; ; {
+		for parent := repository; ; {
 			slash := strings.LastIndexByte(parent, '/')
 			if slash < 0 {
 				break
 			}
 			parent = parent[:slash]
 			if _, local := p.localOnlyPrefixes[parent]; local {
-				return "repository_local_only"
+				return true
 			}
 		}
+	}
+	return false
+}
+
+func (p fallbackPolicy) rejection(repo resolvedRepository) string {
+	if p.localOnly(repo.downstream) {
+		return "repository_local_only"
 	}
 	if _, denied := p.denied[repo.logicalRegistry]; denied {
 		return "registry_denied"
@@ -126,6 +132,10 @@ func (p fallbackPolicy) rejection(repo resolvedRepository) string {
 // classify runs only after a candidate backend 404. Normalization chooses
 // the upstream without changing the backend's repository name or authority.
 func (p fallbackPolicy) classify(r *http.Request) (readRequest, string) {
+	return p.classifyRead(r, "")
+}
+
+func (p fallbackPolicy) classifyRead(r *http.Request, namespace string) (readRequest, string) {
 	if r.URL.EscapedPath() != r.URL.Path {
 		return readRequest{}, ""
 	}
@@ -149,11 +159,11 @@ func (p fallbackPolicy) classify(r *http.Request) (readRequest, string) {
 			return readRequest{}, ""
 		}
 	case "blobs":
-		if r.Method != http.MethodGet || !digestPattern.MatchString(ref) {
+		if (r.Method != http.MethodGet && !(namespace != "" && r.Method == http.MethodHead)) || !digestPattern.MatchString(ref) {
 			return readRequest{}, ""
 		}
 	case "tags":
-		if r.Method != http.MethodGet || ref != "list" {
+		if namespace != "" || r.Method != http.MethodGet || ref != "list" {
 			return readRequest{}, ""
 		}
 		if r.URL.RawQuery != "" {
@@ -164,13 +174,35 @@ func (p fallbackPolicy) classify(r *http.Request) (readRequest, string) {
 	default:
 		return readRequest{}, ""
 	}
-	if kind != "tags" && (r.URL.RawQuery != "" || r.URL.ForceQuery) {
+	if namespace == "" && kind != "tags" && (r.URL.RawQuery != "" || r.URL.ForceQuery) {
 		return readRequest{}, ""
 	}
-	repo, err := resolveRepository(path[:kindSep])
+	original := path[:kindSep]
+	repository := original
+	if namespace != "" {
+		if first, rest, ok := strings.Cut(original, "/"); ok && (strings.ContainsAny(first, ".:") || first == "localhost") {
+			if logicalRegistry(first) != namespace {
+				return readRequest{}, "namespace_mismatch"
+			}
+			repository = rest
+		}
+	}
+	bare := repository
+	if namespace != "" {
+		repository = namespace + "/" + bare
+	}
+	repo, err := resolveRepository(repository)
 	read := readRequest{kind: kind, reference: ref, repository: repo}
 	if err != nil {
 		return read, "invalid_repository"
+	}
+	if namespace != "" {
+		normalized := repo.source.RepositoryStr()
+		repo.downstream = namespace + "/" + normalized
+		read.repository = repo
+		if p.localOnly(original) || p.localOnly(bare) || p.localOnly(normalized) {
+			return read, "repository_local_only"
+		}
 	}
 	if kind == "tags" && repo.implicitDockerHub {
 		return readRequest{}, ""

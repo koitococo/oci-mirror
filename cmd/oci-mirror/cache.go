@@ -300,6 +300,10 @@ func (c *mirrorCache) serveBlob(w http.ResponseWriter, r *http.Request, repo res
 		return
 	}
 	setRequestCache(r.Context(), "miss")
+	if r.Method == http.MethodHead {
+		c.serveColdBlobHead(w, r, repo, digest)
+		return
+	}
 	flight := c.joinBlobFlight(repo, key)
 	if earlyBlobGET(r) {
 		c.serveColdBlob(w, r, key, flight, retry)
@@ -654,7 +658,9 @@ func manifestValidationFailure(resp *http.Response, reason string, err error, fi
 func readFetchFailed(w http.ResponseWriter, r *http.Request, repo resolvedRepository, kind, ref string, err error, retry backendRetry) {
 	status, code, message := fetchFailureResponse(kind, err)
 	event, fallbackStage := "manifest_request_failed", "manifest_fetch"
-	if kind == "tags" {
+	if kind == "blobs" {
+		event, fallbackStage = "blob_request_failed", "blob_fetch"
+	} else if kind == "tags" {
 		event, fallbackStage = "tags_request_failed", "tags_fetch"
 	}
 	stage, reason := diagnosticDetails(err, fallbackStage)

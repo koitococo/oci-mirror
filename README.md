@@ -1,6 +1,6 @@
 # OCI Registry Mirror
 
-这是一个部署在可信内网的通用 Registry Mirror。客户端到 Mirror 的下游认证和仓库授权由后端负责；Mirror 到上游 Registry 的回源认证默认匿名，可单独配置拉取凭据。
+这是一个部署在可信内网的通用 Registry Mirror。后端负责验证客户端身份和仓库读取权限。Mirror 可通过 `-upstream-authfile` 使用单独的上游拉取凭据。带 [`ns` 的镜像读取](#containerd-镜像端点)也由 Zot 授权，但不会读取 Zot 中的同名镜像。
 
 需要调整缓存、回源限速或凭据轮换？见 [中文 CLI 参数参考](docs/cli.md)。
 
@@ -8,7 +8,7 @@
 
 同一个引用（例如 `mirror-poc.test:15443/registry.k8s.io/pause:3.10`）可以先从公网 Pull，再由正常 Push 写入 Zot 并覆盖该 Tag。删除 Zot 的覆盖后，若允许回退，入口重新使用 Mirror 缓存；默认关闭 Manifest TTL 时，返回已固定的公网版本。Mirror 缓存不写入 Zot，也不会让 Push 误以为 Zot 已有某个 Blob。
 
-`-backend` 指定受操作者信任的私有 HTTP/HTTPS Registry origin（可使用 IP 或 DNS 名称；在可信容器网络以外应使用 HTTPS），`-cache-dir` 必填。`-listen` 接受 IP 字面量和端口，默认 `127.0.0.1:15000`；在独立的 Docker 网络中可显式绑定 `0.0.0.0:15000`，由 ingress 访问而不发布宿主机端口。后端可使用符合下述契约的 Zot 或 Distribution。客户端连接受信任的 HTTPS 入口；Mirror 原样转发正常的 `/v2/` 探测与具体资源请求的 `Authorization`，并透传后端认证挑战。Mirror 不验证下游凭据、不读取后端 JWT 证书或 issuer，也不会把 `/v2/` 成功当作具体仓库的拉取授权。客户端的 `Authorization` 不会转发给上游。
+`-backend` 指定受操作者信任的私有 HTTP/HTTPS Registry origin（可使用 IP 或 DNS 名称；在可信容器网络以外应使用 HTTPS），`-cache-dir` 必填。`-listen` 接受 IP 字面量和端口，默认 `127.0.0.1:15000`；在独立的 Docker 网络中可显式绑定 `0.0.0.0:15000`，由 ingress 访问而不发布宿主机端口。后端可使用符合下述契约的 Zot 或 Distribution。客户端连接受信任的 HTTPS 入口；对于走后端的请求，Mirror 原样转发 `Authorization` 并透传后端认证挑战，包括普通的 `/v2/` 探测。Mirror 不验证下游凭据、不读取后端 JWT 证书或 issuer，也不会把 `/v2/` 成功当作具体仓库的拉取授权。客户端的 `Authorization` 不会转发给上游。
 
 后端是本地存储和写入的权威：须先执行具体资源的鉴权再查找，不得把拒绝或故障伪装成类型化缺失。使用本地优先语义时，不能启用后端自身的代理缓存（如 Distribution proxy 或 Zot Sync）。Mirror 不用缓存代替后端上传检查，也不重写 `Location`；Distribution 应配置 `http.relativeurls: true` 或将 `http.host` 指向客户端可达的公开入口。
 
@@ -167,17 +167,40 @@ kill -0 "$mirror_pid"
 
 ## 动态上游
 
-具体资源得到可信本地缺失后，只有策略允许才回退。仅用于私有存储和推送的命名空间可设置 `-local-only-repository='private/*'`（可重复，按客户端原始仓库路径的前缀匹配，不含入口域名）。这会匹配 `private/app` 和 `private/team/app`，但不匹配 `private` 或 `private-other/app`。匹配仓库的读取和上传都只走后端；推送前的 Manifest HEAD 缺失检查直接返回后端 `404`，不会访问 Mirror 缓存或尝试回源。同名公网覆盖仓库不要纳入这些前缀。
+不带 `ns` 时，具体资源得到可信本地缺失并且策略允许后才回退。仅用于私有存储和推送的命名空间可设置 `-local-only-repository='private/*'`（可重复，按客户端原始仓库路径的前缀匹配，不含入口域名）。这会匹配 `private/app` 和 `private/team/app`，但不匹配 `private` 或 `private-other/app`。匹配仓库的读取和上传都只走后端；推送前的 Manifest HEAD 缺失检查直接返回后端 `404`，不会访问 Mirror 缓存或尝试回源。同名公网覆盖仓库不要纳入这些前缀。
 
 `-allow-registry`、`-deny-registry` 都可重复，按规范化后的逻辑 Registry 匹配：deny 优先；allow 为空时不额外限制 Registry（包括 Docker Hub），非空时只允许列出的 Registry。上游连接仍必须通过出站策略。
 
-规范化只用于确定回源位置：`alpine`、`library/alpine` 自动回退到 Docker Hub，API 是 `registry-1.docker.io`，官方镜像补 `library/`。后端路径、鉴权 scope 和覆盖 Tag 保持客户端原仓库名，缓存同时按原仓库名和规范化来源隔离。短名的回源映射不授予后端读取权限。上游须使用 HTTPS/443，不能用路径指定端口、IP 或上游凭据。
+不带 `ns` 时，规范化只用于确定回源位置：`alpine`、`library/alpine` 自动回退到 Docker Hub，API 是 `registry-1.docker.io`，官方镜像补 `library/`。后端路径、鉴权 scope 和覆盖 Tag 保持客户端原仓库名，缓存同时按原仓库名和规范化来源隔离。短名的回源映射不授予后端读取权限。上游须使用 HTTPS/443，不能用路径指定端口、IP 或上游凭据。
 
 短名（如 `run-npu/ssh-helper`）隐式回源 Docker Hub 时，如果 Hub 最终返回非 `200` 的 HTTP 状态，且 Mirror 尚未向客户端开始发送响应，则重新查询本地后端并返回它的结果（包括 `404`）。本地原有命中、认证或后端错误不会触发回源；显式指定 `docker.io/…` 的请求仍按通常的回源错误语义处理。DNS、连接、缓存或内容校验错误不属于此规则。
 
 显式指定上游 Registry 的仓库可列出实时上游标签，例如 `skopeo inspect docker://mirror.local/docker.io/library/alpine`。标签列表先查后端，只在仓库可信缺失且策略允许时回源；不合并本地与上游标签，不写入 Mirror 缓存。分页仍访问 Mirror。`alpine`、`library/alpine` 等未指定 Registry 的仓库只返回本地标签列表。
 
 上游连接池和同仓库 pull token 可复用；速率与鉴权上下文数有界，见[出站参数](docs/poc.md#上游认证与出站策略)。
+
+### containerd 镜像端点
+
+将 [containerd 的镜像端点](https://github.com/containerd/containerd/blob/main/docs/hosts.md#registry-host-namespace)设为 Mirror 的根 URL（如 `https://mirror.example.com`）。不必给端点添加 Registry 路径前缀或配置仓库名重写：containerd 会在请求的 `ns` 查询参数中带上原 Registry。例如，以下两种请求都读取 Docker Hub 的 `rancher/rke2-runtime:TAG`：
+
+```http
+HEAD /v2/rancher/rke2-runtime/manifests/TAG?ns=docker.io
+GET /v2/docker.io/rancher/rke2-runtime/manifests/TAG?ns=docker.io
+```
+
+`ns` 只用于 Manifest 和 Blob 的 `GET` / `HEAD`。它必须是唯一的查询参数，值为不带端口的 DNS 主机名；空值、重复值、附带其他参数、路径中的 Registry 与 `ns` 不一致或用于其他操作时返回 `400`。
+
+Mirror 在查缓存之前，带上客户端原有的 `Authorization` 向 Zot 发起仓库读取权限探测。上面两种路径都使用规范化仓库名 `docker.io/rancher/rke2-runtime`，探测请求均为 `GET /v2/docker.io/rancher/rke2-runtime/tags/list?n=1`。请在 Zot ACL 中授予这个仓库的 `read` 权限；如果使用 Bearer token，拉取 scope 为 `repository:docker.io/rancher/rke2-runtime:pull`。
+
+Zot 会先检查该仓库的读取权限，再查标签。Mirror 只接受同一仓库的 `200` 标签列表 JSON，或可信且指向同一仓库的 `404 NAME_UNKNOWN`。后者允许读取已获授权但尚未存入 Zot 的仓库。Mirror 不使用或返回探测正文里的标签，也不向 Zot 查询 Manifest 或 Blob，因此不会读取同名覆盖。若 Zot 返回 `401` 或 `403`，Mirror 会返回拒绝并保留认证挑战。无法确认授权的响应、连接失败和后端错误也会终止读取，不访问 Mirror 缓存或上游。
+
+通过探测后，Mirror 使用现有缓存和回源流程，无须新增启动参数。缓存按规范化仓库名和上游来源隔离，可与使用同一仓库名且已获授权的不带 `ns` 的回退请求共享。回源时使用 `-upstream-authfile` 中匹配的凭据，客户端凭据只发往 Zot。
+
+Blob HEAD 在对应缓存命中时使用已校验的 Blob 元数据，冷请求向上游发 HEAD，不下载 Blob。
+
+Mirror 仍按规范化的上游 Registry 应用 `-allow-registry` 和 `-deny-registry`，并按原始仓库路径、去掉 Registry 的仓库路径和带规范化 Registry 的仓库路径检查 `-local-only-repository`。例如 `rancher/*` 和 `docker.io/rancher/*` 都能阻止上述请求。策略拒绝时直接返回 `404`，不查询 Zot、缓存或上游；允许后遇到上游错误也不会重新查询 Zot。
+
+回源及重定向的每一跳都应用现有出站策略，包括已配置的 `-private-dns-host` 例外。
 
 ### 可选上游认证
 
@@ -213,7 +236,7 @@ services:
 
 认证握手默认只信任 Registry 自身（Docker Hub 也信任 `auth.docker.io`）。确需独立令牌服务时，可用 `-upstream-auth-realm=registry.example.com=auth.example.com` 为该 Registry 增加一个精确主机名；仍适用 HTTPS/443、出站策略和 `-deny-registry`。启动时凭据文件不可用、回源所用的凭据条目不可用、上游拒绝凭据（按需先刷新 token），或握手目的地不受信任时，Mirror 告警并尝试匿名回源。匿名成功则正常返回，并按池内 pull scope 复用该选择，直至该上下文被淘汰、凭据成功重载或进程重启；匿名失败仍按原有状态处理。
 
-上游账号由 Mirror 共享，不是客户端身份。仅在后端对原仓库名执行读取 ACL 并返回可信缺失后，才会查 Mirror 缓存或回源。已缓存的私有内容仍受该 ACL 控制；清空上游凭据不撤销客户端权限，也不会清除持久缓存。开放匿名读取的后端不应配置可读私有内容的上游账号。
+上游账号由 Mirror 共享。访问上游账号可读取的私有镜像之前，客户端必须通过后端的仓库读取授权。清空上游凭据不会撤销客户端权限，也不会清除持久缓存。开放匿名读取的后端不应配置可读私有内容的上游账号。带 `ns` 的请求按[镜像端点的规范化仓库名](#containerd-镜像端点)配置 ACL。
 
 ## 持久缓存
 

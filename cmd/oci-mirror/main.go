@@ -29,9 +29,9 @@ type readRequest struct {
 	repository      resolvedRepository
 }
 
-type backendMiss struct{ read readRequest }
+type mirrorRead struct{ read readRequest }
 
-func (*backendMiss) Error() string { return "backend reported a local miss" }
+func (*mirrorRead) Error() string { return "request routed to Mirror cache" }
 
 func newBackendTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -83,6 +83,7 @@ func overlay(backend *url.URL, policy fallbackPolicy, cache *mirrorCache, transp
 			r.SetURL(backend)
 			r.Out.Host = r.In.Host
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
+			rewriteNamespaceProbe(r.Out)
 			r.SetXForwarded()
 			r.Out.Header.Set(requestIDHeader, requestID(r.Out.Context()))
 		},
@@ -99,6 +100,11 @@ func overlay(backend *url.URL, policy fallbackPolicy, cache *mirrorCache, transp
 	localProxy := *proxy
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		_ = localProxy.ModifyResponse(resp)
+		if resp.Request != nil {
+			if pull, _ := resp.Request.Context().Value(namespacePullKey{}).(*namespacePull); pull != nil {
+				return namespaceProbeResult(resp, pull.read)
+			}
+		}
 		if resp.StatusCode != http.StatusNotFound || resp.Request == nil {
 			return nil
 		}
@@ -117,12 +123,22 @@ func overlay(backend *url.URL, policy fallbackPolicy, cache *mirrorCache, transp
 		slog.DebugContext(resp.Request.Context(), "backend_fallback",
 			"request_id", requestID(resp.Request.Context()), "method", resp.Request.Method,
 			"kind", read.kind, "backend_status", resp.StatusCode)
-		return &backendMiss{read}
+		return &mirrorRead{read}
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		var miss *backendMiss
+		if errors.Is(err, errNamespaceProbe) {
+			registryError(w, http.StatusBadGateway, "UNAVAILABLE", errNamespaceProbe.Error())
+			return
+		}
+		var miss *mirrorRead
 		if !errors.As(err, &miss) {
 			localProxy.ErrorHandler(w, r, err)
+			return
+		}
+		if pull, _ := r.Context().Value(namespacePullKey{}).(*namespacePull); pull != nil {
+			// ModifyResponse errors reach this handler with the rewritten
+			// probe request. Serve the client's original method and headers.
+			cache.serve(w, pull.original, miss.read, nil)
 			return
 		}
 		var retry backendRetry
@@ -144,7 +160,11 @@ func overlay(backend *url.URL, policy fallbackPolicy, cache *mirrorCache, transp
 			slog.InfoContext(ctx, "http_request", "request_id", entry.id,
 				"method", r.Method, "url", r.URL.EscapedPath(), "cache", entry.cache)
 		}()
-		proxy.ServeHTTP(w, r.WithContext(ctx))
+		r = r.WithContext(ctx)
+		if serveNamespacePull(w, r, policy, proxy) {
+			return
+		}
+		proxy.ServeHTTP(w, r)
 	})
 }
 
