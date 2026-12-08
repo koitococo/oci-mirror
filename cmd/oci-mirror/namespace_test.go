@@ -295,3 +295,101 @@ func TestNamespaceZotMissUsesUpstreamAuthFile(t *testing.T) {
 		t.Errorf("Zot probes, authfile token requests, authenticated manifest fetches = %d, %d, %d; want one of each", probes, tokenCalls, manifestCalls)
 	}
 }
+
+func TestSelfNamespaceZotFirst(t *testing.T) {
+	const (
+		self         = "r.ltkk.run"
+		manifestPath = "/v2/docker.io/library/alpine/manifests/latest"
+		hubPath      = "/v2/library/alpine/manifests/latest"
+		challenge    = `Bearer realm="https://auth.example/token",service="Zot"`
+	)
+	blobPath := "/v2/docker.io/library/alpine/blobs/sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, method, path, query, self string
+		zot, want, zotCalls             int
+		fallback                        bool
+	}{
+		{"Zot hit", http.MethodGet, manifestPath, "?ns=" + self, self, 200, 200, 1, false},
+		{"Zot miss", http.MethodGet, manifestPath, "?ns=" + self, self, 404, 200, 2, true},
+		{"Zot challenge", http.MethodGet, manifestPath, "?ns=" + self, self, 401, 401, 1, false},
+		{"Blob HEAD miss", http.MethodHead, blobPath, "?ns=" + self, self, 404, 404, 1, false},
+		{"bare local path", http.MethodGet, "/v2/private/app/manifests/latest", "?ns=" + self, self, 200, 200, 1, false},
+		{"case insensitive self", http.MethodGet, manifestPath, "?ns=R.LTKK.RUN", self, 200, 200, 1, false},
+		{"self upstream with ns", http.MethodGet, "/v2/" + self + "/library/alpine/manifests/latest", "?ns=" + self, self, 404, 404, 1, false},
+		{"self upstream without ns", http.MethodGet, "/v2/" + self + "/library/alpine/manifests/latest", "", self, 404, 404, 1, false},
+		{"undefined self", http.MethodGet, manifestPath, "?ns=" + self, "", 0, 400, 0, false},
+		{"extra parameter", http.MethodGet, manifestPath, "?ns=" + self + "&other=1", self, 0, 400, 0, false},
+		{"duplicate ns", http.MethodGet, manifestPath, "?ns=" + self + "&ns=" + self, self, 0, 400, 0, false},
+		{"unsupported method", http.MethodPut, manifestPath, "?ns=" + self, self, 0, 400, 0, false},
+		{"unsupported resource", http.MethodGet, "/v2/docker.io/library/alpine/tags/list", "?ns=" + self, self, 0, 400, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			segments := strings.Split(strings.TrimPrefix(tc.path, "/v2/"), "/")
+			repo := strings.Join(segments[:len(segments)-2], "/")
+			miss := fmt.Sprintf(`{"errors":[{"code":"NAME_UNKNOWN","detail":{"name":%q}}]}`, repo)
+			var zotCalls, upstreamManifests atomic.Int32
+			zot := upstreamAuthRoundTripper(func(r *http.Request) (*http.Response, error) {
+				call := zotCalls.Add(1)
+				method := tc.method
+				if call == 2 && tc.fallback {
+					method = http.MethodHead
+				}
+				if int(call) > tc.zotCalls || r.Method != method || r.URL.Host != "zot.example" ||
+					r.URL.Path != tc.path || r.URL.RawQuery != "" || r.URL.ForceQuery ||
+					r.Header.Get("Authorization") != namespaceTestZotAuth || r.Header.Get("Cookie") != "downstream=private" {
+					return namespaceTestUnexpected(t, "Zot")(r)
+				}
+				headers := http.Header{"Content-Type": {"application/json"}, "X-Zot-Test": {"original"}}
+				body := "Zot response"
+				switch tc.zot {
+				case http.StatusNotFound:
+					body = miss
+				case http.StatusUnauthorized:
+					headers.Set("WWW-Authenticate", challenge)
+				}
+				return namespaceTestResponse(r, tc.zot, headers, body)
+			})
+			upstream := upstreamAuthRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if !tc.fallback || zotCalls.Load() != int32(tc.zotCalls) ||
+					r.URL.Scheme != "https" || r.URL.Host != namespaceTestHub || r.URL.RawQuery != "" ||
+					r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+					return namespaceTestUnexpected(t, "upstream")(r)
+				}
+				switch {
+				case r.URL.Path == "/v2/":
+					return namespaceTestResponse(r, http.StatusOK, nil, "")
+				case r.Method == http.MethodGet && r.URL.Path == hubPath:
+					upstreamManifests.Add(1)
+					return namespaceTestResponse(r, http.StatusOK, http.Header{"Content-Type": {namespaceTestMedia}}, namespaceTestManifest)
+				default:
+					return namespaceTestUnexpected(t, "upstream")(r)
+				}
+			})
+			handler := namespaceTestHandler(t, fallbackPolicy{self: tc.self}, upstreamAuth{}, zot, upstream)
+			res := namespaceTestRequest(handler, tc.method, tc.path+tc.query)
+			if res.Code != tc.want || zotCalls.Load() != int32(tc.zotCalls) {
+				t.Fatalf("status %d, Zot calls %d; want %d, %d; body %q", res.Code, zotCalls.Load(), tc.want, tc.zotCalls, res.Body)
+			}
+			switch {
+			case tc.fallback:
+				if upstreamManifests.Load() != 1 || res.Body.String() != namespaceTestManifest || res.Header().Get("X-Zot-Test") != "" {
+					t.Fatalf("expected one upstream manifest; got %d, body %q, headers %v", upstreamManifests.Load(), res.Body, res.Header())
+				}
+			case tc.zotCalls > 0:
+				wantBody := "Zot response"
+				if tc.zot == http.StatusNotFound {
+					wantBody = miss
+				}
+				if tc.method == http.MethodHead {
+					wantBody = ""
+				}
+				if res.Header().Get("X-Zot-Test") != "original" || res.Body.String() != wantBody {
+					t.Fatalf("expected original Zot response, got body %q, headers %v", res.Body, res.Header())
+				}
+				if tc.zot == http.StatusUnauthorized && res.Header().Get("WWW-Authenticate") != challenge {
+					t.Fatalf("Zot challenge not preserved: %v", res.Header())
+				}
+			}
+		})
+	}
+}

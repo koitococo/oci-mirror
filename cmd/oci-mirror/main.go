@@ -171,6 +171,7 @@ func overlay(backend *url.URL, policy fallbackPolicy, cache *mirrorCache, transp
 func run() error {
 	listen := flag.String("listen", "127.0.0.1:15000", "listen IP address and port (defaults to loopback)")
 	backendURL := flag.String("backend", "", "local-only Registry V2 HTTP or HTTPS origin (required)")
+	self := flag.String("self", "", "public DNS hostname of this Registry (optional; matching ns uses Zot-first routing)")
 	cacheDir := flag.String("cache-dir", "", "directory for the persistent Mirror cache (required)")
 	limits := cacheLimitFlags()
 	upstreamLimit := upstreamLimitFlags()
@@ -209,6 +210,10 @@ func run() error {
 		return nil
 	})
 	flag.Parse()
+	policy.self = strings.ToLower(*self)
+	if policy.self != "" && !registryDNS(policy.self) {
+		return errors.New("-self must be a DNS hostname without port or IP literal")
+	}
 
 	if _, err := netip.ParseAddrPort(*listen); err != nil {
 		return errors.New("-listen must be an IP address with port")

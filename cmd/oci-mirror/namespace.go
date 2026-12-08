@@ -32,11 +32,27 @@ func serveNamespacePull(w http.ResponseWriter, r *http.Request, policy fallbackP
 	if !present && (err == nil || !hasNamespaceKey(r.URL.RawQuery)) {
 		return false
 	}
-	w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
-	if err != nil || len(namespaces) != 1 || len(query) != 1 || !registryDNS(namespaces[0]) {
+	isSelf := policy.self != "" && len(namespaces) == 1 && strings.EqualFold(namespaces[0], policy.self)
+	if err != nil || len(namespaces) != 1 || len(query) != 1 || (!isSelf && !registryDNS(namespaces[0])) {
+		w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
 		registryError(w, http.StatusBadRequest, "NAME_INVALID", "expected a single ns query parameter containing a registry DNS hostname")
 		return true
 	}
+	if isSelf {
+		if _, kind, _ := registryReadPath(r, true); kind != "" {
+			// The endpoint is the requested Registry, not a mirror of another
+			// Registry. Keep the repository as sent and use the Zot-first path.
+			target := *r.URL
+			target.RawQuery, target.ForceQuery = "", false
+			r.URL = &target
+			proxy.ServeHTTP(w, r)
+			return true
+		}
+		w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
+		registryError(w, http.StatusBadRequest, "NAME_INVALID", "ns requires a manifest or blob GET/HEAD")
+		return true
+	}
+	w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
 	read, reason := policy.classifyRead(r, logicalRegistry(namespaces[0]))
 	if read.kind == "" || reason == "invalid_repository" {
 		registryError(w, http.StatusBadRequest, "NAME_INVALID", "ns requires a manifest or blob GET/HEAD and a repository matching the registry namespace")

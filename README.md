@@ -1,6 +1,6 @@
 # OCI Registry Mirror
 
-这是一个部署在可信内网的通用 Registry Mirror。后端负责验证客户端身份和仓库读取权限。Mirror 可通过 `-upstream-authfile` 使用单独的上游拉取凭据。带 [`ns` 的镜像读取](#containerd-镜像端点)也由 Zot 授权，但不会读取 Zot 中的同名镜像。
+这是一个部署在可信内网的通用 Registry Mirror。后端负责验证客户端身份和仓库读取权限。Mirror 可通过 `-upstream-authfile` 使用单独的上游拉取凭据。
 
 需要调整缓存、回源限速或凭据轮换？见 [中文 CLI 参数参考](docs/cli.md)。
 
@@ -188,9 +188,11 @@ HEAD /v2/rancher/rke2-runtime/manifests/TAG?ns=docker.io
 GET /v2/docker.io/rancher/rke2-runtime/manifests/TAG?ns=docker.io
 ```
 
-`ns` 只用于 Manifest 和 Blob 的 `GET` / `HEAD`。它必须是唯一的查询参数，值为不带端口的 DNS 主机名；空值、重复值、附带其他参数、路径中的 Registry 与 `ns` 不一致或用于其他操作时返回 `400`。
+`ns` 只用于 Manifest 和 Blob 的 `GET` / `HEAD`。它必须是唯一的查询参数，值为不带端口的 DNS 主机名；空值、重复值、附带其他参数或用于其他操作时返回 `400`。除下述自域名例外，路径中的显式 Registry 与 `ns` 不一致也返回 `400`。
 
-Mirror 在查缓存之前，带上客户端原有的 `Authorization` 向 Zot 发起仓库读取权限探测。上面两种路径都使用规范化仓库名 `docker.io/rancher/rke2-runtime`，探测请求均为 `GET /v2/docker.io/rancher/rke2-runtime/tags/list?n=1`。请在 Zot ACL 中授予这个仓库的 `read` 权限；如果使用 Bearer token，拉取 scope 为 `repository:docker.io/rancher/rke2-runtime:pull`。
+如果客户端通过透明镜像端点拉取该 Mirror 自己的镜像，启动时指定 `--self=r.ltkk.run`。例如 `GET /v2/docker.io/library/alpine/manifests/latest?ns=r.ltkk.run` 会去掉 `ns`，保留 `docker.io/library/alpine`，像普通请求一样先查 Zot：本地命中直接返回，可信缺失且策略允许才回退到 Docker Hub。不发标签授权探测；Blob HEAD 仍只查 Zot。`--self` 指定的域名也不会被选为回源 Registry。
+
+对于其他 `ns`，Mirror 在查缓存之前，带上客户端原有的 `Authorization` 向 Zot 发起仓库读取权限探测。上面两种 Docker Hub 路径都使用规范化仓库名 `docker.io/rancher/rke2-runtime`，探测请求均为 `GET /v2/docker.io/rancher/rke2-runtime/tags/list?n=1`。请在 Zot ACL 中授予这个仓库的 `read` 权限；如果使用 Bearer token，拉取 scope 为 `repository:docker.io/rancher/rke2-runtime:pull`。
 
 Zot 会先检查该仓库的读取权限，再查标签。Mirror 只接受同一仓库的 `200` 标签列表 JSON，或可信且指向同一仓库的 `404 NAME_UNKNOWN`。后者允许读取已获授权但尚未存入 Zot 的仓库。Mirror 不使用或返回探测正文里的标签，也不向 Zot 查询 Manifest 或 Blob，因此不会读取同名覆盖。若 Zot 返回 `401` 或 `403`，Mirror 会返回拒绝并保留认证挑战。无法确认授权的响应、连接失败和后端错误也会终止读取，不访问 Mirror 缓存或上游。
 

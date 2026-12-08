@@ -98,6 +98,7 @@ func resolveRepository(raw string) (resolvedRepository, error) {
 
 type fallbackPolicy struct {
 	allowed, denied, localOnlyPrefixes map[string]struct{}
+	self                               string // Public DNS hostname, not an upstream source.
 }
 
 func (p fallbackPolicy) localOnly(repository string) bool {
@@ -120,6 +121,9 @@ func (p fallbackPolicy) rejection(repo resolvedRepository) string {
 	if p.localOnly(repo.downstream) {
 		return "repository_local_only"
 	}
+	if p.self != "" && repo.logicalRegistry == logicalRegistry(p.self) {
+		return "registry_denied"
+	}
 	if _, denied := p.denied[repo.logicalRegistry]; denied {
 		return "registry_denied"
 	}
@@ -135,49 +139,56 @@ func (p fallbackPolicy) classify(r *http.Request) (readRequest, string) {
 	return p.classifyRead(r, "")
 }
 
-func (p fallbackPolicy) classifyRead(r *http.Request, namespace string) (readRequest, string) {
+func registryReadPath(r *http.Request, namespaced bool) (string, string, string) {
 	if r.URL.EscapedPath() != r.URL.Path {
-		return readRequest{}, ""
+		return "", "", ""
 	}
 	path, ok := strings.CutPrefix(r.URL.Path, "/v2/")
 	if !ok {
-		return readRequest{}, ""
+		return "", "", ""
 	}
 	refSep := strings.LastIndexByte(path, '/')
 	if refSep < 0 {
-		return readRequest{}, ""
+		return "", "", ""
 	}
 	kindSep := strings.LastIndexByte(path[:refSep], '/')
 	if kindSep < 0 {
-		return readRequest{}, ""
+		return "", "", ""
 	}
 	kind, ref := path[kindSep+1:refSep], path[refSep+1:]
 	switch kind {
 	case "manifests":
 		if (r.Method != http.MethodGet && r.Method != http.MethodHead) ||
 			(!tagPattern.MatchString(ref) && !digestPattern.MatchString(ref)) {
-			return readRequest{}, ""
+			return "", "", ""
 		}
 	case "blobs":
-		if (r.Method != http.MethodGet && !(namespace != "" && r.Method == http.MethodHead)) || !digestPattern.MatchString(ref) {
-			return readRequest{}, ""
+		if (r.Method != http.MethodGet && !(namespaced && r.Method == http.MethodHead)) || !digestPattern.MatchString(ref) {
+			return "", "", ""
 		}
 	case "tags":
-		if namespace != "" || r.Method != http.MethodGet || ref != "list" {
-			return readRequest{}, ""
+		if namespaced || r.Method != http.MethodGet || ref != "list" {
+			return "", "", ""
 		}
 		if r.URL.RawQuery != "" {
 			if _, err := tagPageQuery(r.URL.RawQuery); err != nil {
-				return readRequest{}, ""
+				return "", "", ""
 			}
 		}
 	default:
+		return "", "", ""
+	}
+	if !namespaced && kind != "tags" && (r.URL.RawQuery != "" || r.URL.ForceQuery) {
+		return "", "", ""
+	}
+	return path[:kindSep], kind, ref
+}
+
+func (p fallbackPolicy) classifyRead(r *http.Request, namespace string) (readRequest, string) {
+	original, kind, ref := registryReadPath(r, namespace != "")
+	if kind == "" {
 		return readRequest{}, ""
 	}
-	if namespace == "" && kind != "tags" && (r.URL.RawQuery != "" || r.URL.ForceQuery) {
-		return readRequest{}, ""
-	}
-	original := path[:kindSep]
 	repository := original
 	if namespace != "" {
 		if first, rest, ok := strings.Cut(original, "/"); ok && (strings.ContainsAny(first, ".:") || first == "localhost") {
